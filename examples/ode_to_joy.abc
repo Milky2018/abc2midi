@@ -1,0 +1,17 @@
+X:1
+T:Ode to Joy
+C:Ludwig van Beethoven
+M:4/4
+L:1/4
+Q:"Allegro assai" 1/4=124
+V:1 name="Melody" program=0 velocity=92
+V:2 name="Bass & Harmony" clef=bass program=0 velocity=70
+K:D
+V:1
+!mf! F F G A | A G F E | D D E F |1 F>E E2 :|2 E>D D2 ||
+!f! E E F D | E F/G/ F D | E F/G/ F E | D E A,2 |
+!ff! F F G A | A G F E | D D E F | E>D [DFAd]2 |]
+V:2
+[D,A,]2 [D,A,]2 | [A,,A,]2 [D,A,]2 | [D,A,]2 [A,,G,]2 |1 [D,A,]2 [A,,A,]2 :|2 [A,,G,]2 [D,F,]2 ||
+[A,,A,]2 [D,A,]2 | [A,,A,]2 [D,A,]2 | [A,,A,]2 [^G,,E,]2 | [A,,F,] [A,,G,] [A,,E,]2 |
+[D,A,]2 [D,A,]2 | [A,,A,]2 [D,A,]2 | [D,A,]2 [G,,B,]2 | [A,,G,]2 [D,,D,]2 |]

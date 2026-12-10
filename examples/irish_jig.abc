@@ -1,0 +1,20 @@
+X:1
+T:The Kesh Jig
+C:Traditional Irish
+R:Jig
+M:6/8
+L:1/8
+Q:3/8=116
+V:1 name="Fiddle" program=40 velocity=92
+V:2 name="Acoustic Guitar" clef=bass program=24 velocity=68
+K:G
+V:1
+|: {A}G3 GAB | A3 ABd | edd gdd | edB dBA |
+   {A}G3 GAB | A3 ABd | edd gdB |1 AGF G2D :|2 AGF G2A ||
+|: B3 dBd | ege dBA | B3 dBG | ABA AGA |
+   B3 dBd | ege dBd | (3efg f edB |1 AGF G2A :|2 AGF G3 |]
+V:2
+|: [G,D]3 [G,B,]3 | [D,A,]3 [D,F,]3 | [G,B,]3 [B,D]3 | [C,G,]3 [D,A,]3 |
+   [G,D]3 [G,B,]3 | [D,A,]3 [D,F,]3 | [C,G,]3 [D,A,]3 |1 [D,F,]3 [G,,G,]3 :|2 [D,F,]3 [G,,G,]3 ||
+|: [G,D]3 [B,D]3 | [C,G,]3 [D,A,]3 | [G,D]3 [G,B,]3 | [A,,E,]3 [D,A,]3 |
+   [G,D]3 [B,D]3 | [C,G,]3 [G,B,]3 | [C,G,]3 [D,A,]3 |1 [D,F,]3 [G,,G,]3 :|2 [D,F,]3 [G,,G,]3 |]

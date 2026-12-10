@@ -1,0 +1,1459 @@
+///|
+priv struct CharCursor {
+  chars : Array[Char]
+  mut pos : Int32
+  line : Int32
+}
+
+///|
+fn CharCursor::new(s : StringView, line : Int32) -> CharCursor {
+  let chars : Array[Char] = []
+  for ch in s {
+    chars.push(ch)
+  }
+  { chars, pos: 0, line, }
+}
+
+///|
+fn CharCursor::eof(self : CharCursor) -> Bool {
+  self.pos >= self.chars.length()
+}
+
+///|
+fn CharCursor::peek(self : CharCursor) -> Char? {
+  self.chars.get(self.pos)
+}
+
+///|
+fn CharCursor::peek_at(self : CharCursor, offset : Int32) -> Char? {
+  self.chars.get(self.pos + offset)
+}
+
+///|
+fn CharCursor::advance(self : CharCursor) -> Char? {
+  match self.chars.get(self.pos) {
+    Some(ch) => {
+      self.pos += 1
+      Some(ch)
+    }
+    None => None
+  }
+}
+
+///|
+fn CharCursor::skip_spaces(self : CharCursor) -> Unit {
+  while self.peek() is Some(' ' | '\t') {
+    self.pos += 1
+  }
+}
+
+///|
+fn is_ascii_digit(ch : Char) -> Bool {
+  ch >= '0' && ch <= '9'
+}
+
+///|
+fn is_ascii_alpha(ch : Char) -> Bool {
+  (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+}
+
+///|
+fn ascii_lower(s : StringView) -> String {
+  let sb = StringBuilder()
+  for ch in s {
+    if ch >= 'A' && ch <= 'Z' {
+      let code = ch.to_int() + 32
+      sb.write_char(code.unsafe_to_char())
+    } else {
+      sb.write_char(ch)
+    }
+  }
+  sb.to_string()
+}
+
+///|
+fn CharCursor::parse_uint_opt(self : CharCursor) -> Int32? {
+  if !(self.peek() is Some(first) && is_ascii_digit(first)) {
+    return None
+  }
+  let mut acc = 0
+  while self.peek() is Some(ch) && is_ascii_digit(ch) {
+    acc = acc * 10 + (ch.to_int() - '0'.to_int())
+    self.pos += 1
+  }
+  Some(acc)
+}
+
+///|
+/// Parse an ABC note/rest/chord duration multiplier (`2`, `/`, `//`, `/4`, `3/2`, `3/`).
+fn CharCursor::parse_duration_multiplier(self : CharCursor) -> Rat {
+  let num_opt = self.parse_uint_opt()
+  if self.peek() is Some('/') {
+    let mut slash_count = 0
+    while self.peek() is Some('/') {
+      slash_count += 1
+      self.pos += 1
+    }
+    let num = num_opt.unwrap_or(1)
+    match self.parse_uint_opt() {
+      Some(den) =>
+        if den <= 0 {
+          Rat::from_int(num)
+        } else {
+          // If there were extra slashes before denominator (rare), scale by 2^(slash_count-1)
+          let mut extra = 1
+          for _ in 1..<slash_count {
+            extra *= 2
+          }
+          Rat::from_ints(num, den * extra)
+        }
+      None => {
+        let mut den = 1
+        for _ in 0..<slash_count {
+          den *= 2
+        }
+        Rat::from_ints(num, den)
+      }
+    }
+  } else {
+    match num_opt {
+      Some(n) => if n <= 0 { Rat::one() } else { Rat::from_int(n) }
+      None => Rat::one()
+    }
+  }
+}
+
+///|
+/// Parse an optional accidental (`^`, `^^`, `_`, `__`, `=`).
+fn CharCursor::parse_accidental_opt(self : CharCursor) -> Accidental? {
+  match self.peek() {
+    Some('^') => {
+      self.pos += 1
+      if self.peek() is Some('^') {
+        self.pos += 1
+        Some(DoubleSharp)
+      } else {
+        Some(Sharp)
+      }
+    }
+    Some('_') => {
+      self.pos += 1
+      if self.peek() is Some('_') {
+        self.pos += 1
+        Some(DoubleFlat)
+      } else {
+        Some(Flat)
+      }
+    }
+    Some('=') => {
+      self.pos += 1
+      Some(Natural)
+    }
+    _ => None
+  }
+}
+
+///|
+/// Parse a pitch (`accidental? + pitch_letter + octave_modifiers*`).
+fn CharCursor::parse_pitch(self : CharCursor) -> PitchSpec raise AbcError {
+  let accidental = self.parse_accidental_opt()
+  guard self.advance() is Some(ch) else {
+    raise ParseError(line=self.line, message="Unexpected end of line in pitch")
+  }
+  guard DiatonicStep::from_abc_char(ch) is Some((step, base_octave)) else {
+    raise ParseError(
+      line=self.line,
+      message="Expected ABC note letter A-G or a-g, got '\{ch}'",
+    )
+  }
+  let mut octave = base_octave
+  while self.peek() is Some(mod_ch) {
+    match mod_ch {
+      '\'' => {
+        octave += 1
+        self.pos += 1
+      }
+      ',' => {
+        octave -= 1
+        self.pos += 1
+      }
+      _ => break
+    }
+  }
+  { accidental, step, octave, }
+}
+
+///|
+/// Parse a full note (`pitch + duration + optional immediate tie`).
+fn CharCursor::parse_note(self : CharCursor) -> NoteSpec raise AbcError {
+  let pitch = self.parse_pitch()
+  let duration = self.parse_duration_multiplier()
+  let tied = if self.peek() is Some('-') {
+    self.pos += 1
+    true
+  } else {
+    false
+  }
+  { pitch, duration, tied, }
+}
+
+///|
+/// Parse ending numbers such as `1`, `2`, `1,3`, `1-3`.
+fn CharCursor::parse_ending_numbers(self : CharCursor) -> Array[Int32] {
+  let nums : Array[Int32] = []
+  while self.parse_uint_opt() is Some(first) {
+    if self.peek() is Some('-') {
+      self.pos += 1
+      match self.parse_uint_opt() {
+        Some(last) =>
+          if last >= first && last - first <= 32 {
+            for k in first..<=last {
+              nums.push(k)
+            }
+          } else {
+            nums.push(first)
+          }
+        None => nums.push(first)
+      }
+    } else {
+      nums.push(first)
+    }
+    if self.peek() is Some(',') {
+      self.pos += 1
+    } else {
+      break
+    }
+  }
+  nums
+}
+
+///|
+fn strip_comment_and_continuation(raw_line : StringView) -> (String, Bool) {
+  let chars : Array[Char] = []
+  for ch in raw_line {
+    if ch != '\r' {
+      chars.push(ch)
+    }
+  }
+  let sb = StringBuilder()
+  let mut in_quotes = false
+  let mut i = 0
+  while i < chars.length() {
+    let ch = chars[i]
+    if ch == '\\' && i + 1 < chars.length() {
+      let next = chars[i + 1]
+      if next == '%' || next == '"' {
+        sb.write_char(next)
+        i += 2
+        continue
+      }
+    }
+    if ch == '"' {
+      in_quotes = !in_quotes
+      sb.write_char(ch)
+      i += 1
+    } else if ch == '%' && !in_quotes {
+      break
+    } else {
+      sb.write_char(ch)
+      i += 1
+    }
+  }
+  let cleaned = sb.to_string().trim().to_owned()
+  if cleaned.has_suffix("\\") {
+    let without_bs = cleaned[:cleaned.length() - 1].trim().to_owned()
+    (without_bs, true)
+  } else {
+    (cleaned, false)
+  }
+}
+
+///|
+/// Parse a signed decimal integer string strictly.
+pub fn parse_signed_int(s : StringView) -> Int32? {
+  let trimmed = s.trim()
+  let cur = CharCursor::new(trimmed, 1)
+  if cur.eof() {
+    return None
+  }
+  let sign = match cur.peek() {
+    Some('-') => {
+      cur.pos += 1
+      -1
+    }
+    Some('+') => {
+      cur.pos += 1
+      1
+    }
+    _ => 1
+  }
+  guard cur.parse_uint_opt() is Some(mag) && cur.eof() else { return None }
+  Some(sign * mag)
+}
+
+///|
+fn parse_int_strict(
+  s : StringView,
+  line : Int32,
+  what : String,
+) -> Int32 raise AbcError {
+  match parse_signed_int(s) {
+    Some(v) => v
+    None => raise ParseError(line~, message="Invalid \{what}: '\{s}'")
+  }
+}
+
+///|
+/// Parse an ABC `M:` meter specification (`4/4`, `3/4`, `6/8`, `C`, `C|`, `none`, `(2+3)/8`).
+pub fn parse_meter(
+  spec : StringView,
+  line~ : Int32 = 1,
+) -> Meter raise AbcError {
+  let trimmed = spec.trim()
+  if trimmed == "C" {
+    return Meter::common()
+  }
+  if trimmed == "C|" {
+    return Meter::cut()
+  }
+  let lowered = ascii_lower(trimmed)
+  if lowered == "none" || lowered == "" {
+    return Meter::free()
+  }
+  guard trimmed.find("/") is Some(slash_idx) else {
+    raise ParseError(line~, message="Invalid meter '\{trimmed}'")
+  }
+  let lhs = trimmed[:slash_idx].trim()
+  let rhs = trimmed[slash_idx + 1:].trim()
+  // Support additive numerators like `(2+2+3)/8` or `2+3/8`.
+  let clean_lhs = StringBuilder()
+  for ch in lhs {
+    if ch != '(' && ch != ')' && ch != ' ' {
+      clean_lhs.write_char(ch)
+    }
+  }
+  let mut num_sum = 0
+  for part in clean_lhs.to_string().split("+") {
+    if part != "" {
+      num_sum += parse_int_strict(part, line, "meter numerator")
+    }
+  }
+  // Take first integer token of denominator
+  let cur = CharCursor::new(rhs, line)
+  cur.skip_spaces()
+  guard cur.parse_uint_opt() is Some(den) && num_sum > 0 && den > 0 else {
+    raise ParseError(line~, message="Invalid meter '\{trimmed}'")
+  }
+  { num: num_sum, den, is_free: false, }
+}
+
+///|
+/// Parse an ABC `L:` unit note length (`1/8`, `1/16`, `1/4`).
+pub fn parse_unit_length(
+  spec : StringView,
+  line~ : Int32 = 1,
+) -> Rat raise AbcError {
+  let trimmed = spec.trim()
+  if trimmed.find("/") is Some(slash_idx) {
+    let num = parse_int_strict(
+      trimmed[:slash_idx],
+      line,
+      "unit length numerator",
+    )
+    let cur = CharCursor::new(trimmed[slash_idx + 1:], line)
+    cur.skip_spaces()
+    guard cur.parse_uint_opt() is Some(den) && num > 0 && den > 0 else {
+      raise ParseError(line~, message="Invalid unit length '\{trimmed}'")
+    }
+    Rat::from_ints(num, den)
+  } else {
+    let num = parse_int_strict(trimmed, line, "unit length")
+    if num <= 0 {
+      raise ParseError(
+        line~,
+        message="Unit length must be positive: '\{trimmed}'",
+      )
+    }
+    Rat::from_int(num)
+  }
+}
+
+///|
+fn tempo_bpm_from_marking(label : String) -> Int32 {
+  let low = ascii_lower(label)
+  if low.contains("grave") || low.contains("larghissimo") {
+    44
+  } else if low.contains("largo") || low.contains("lento") {
+    52
+  } else if low.contains("adagio") {
+    68
+  } else if low.contains("andante") {
+    84
+  } else if low.contains("moderato") {
+    108
+  } else if low.contains("allegretto") {
+    116
+  } else if low.contains("allegro") {
+    132
+  } else if low.contains("vivace") {
+    152
+  } else if low.contains("presto") {
+    172
+  } else {
+    120
+  }
+}
+
+///|
+/// Parse an ABC `Q:` tempo field (`120`, `1/4=120`, `3/8=80`, `"Allegro" 1/4=132`).
+pub fn parse_tempo(
+  spec : StringView,
+  line~ : Int32 = 1,
+) -> Tempo raise AbcError {
+  let chars : Array[Char] = []
+  for ch in spec.trim() {
+    chars.push(ch)
+  }
+  let rest_sb = StringBuilder()
+  let mut label : String? = None
+  let mut i = 0
+  while i < chars.length() {
+    if chars[i] == '"' {
+      i += 1
+      let q_sb = StringBuilder()
+      while i < chars.length() && chars[i] != '"' {
+        q_sb.write_char(chars[i])
+        i += 1
+      }
+      if i < chars.length() && chars[i] == '"' {
+        i += 1
+      }
+      label = Some(q_sb.to_string())
+    } else {
+      rest_sb.write_char(chars[i])
+      i += 1
+    }
+  }
+  let rest = rest_sb.to_string().trim().to_owned()
+  if rest == "" {
+    let bpm = match label {
+      Some(lbl) => tempo_bpm_from_marking(lbl)
+      None => 120
+    }
+    return { beat_unit: Rat::from_ints(1, 4), bpm, label, }
+  }
+  if rest.find("=") is Some(eq_idx) {
+    let lhs = rest[:eq_idx].trim()
+    let rhs = rest[eq_idx + 1:].trim()
+    let mut beat_sum = Rat::zero()
+    for tok in lhs.split(" ") {
+      let t = tok.trim()
+      if t != "" {
+        beat_sum = beat_sum + parse_unit_length(t, line~)
+      }
+    }
+    if !beat_sum.is_positive() {
+      beat_sum = Rat::from_ints(1, 4)
+    }
+    let cur = CharCursor::new(rhs, line)
+    cur.skip_spaces()
+    guard cur.parse_uint_opt() is Some(bpm) && bpm > 0 else {
+      raise ParseError(line~, message="Invalid tempo BPM in '\{spec}'")
+    }
+    { beat_unit: beat_sum, bpm, label, }
+  } else {
+    let cur = CharCursor::new(rest, line)
+    cur.skip_spaces()
+    guard cur.parse_uint_opt() is Some(bpm) && bpm > 0 else {
+      raise ParseError(line~, message="Invalid tempo '\{spec}'")
+    }
+    { beat_unit: Rat::from_ints(1, 4), bpm, label, }
+  }
+}
+
+///|
+fn parse_mode_name(raw : StringView, line : Int32) -> Mode raise AbcError {
+  let low = ascii_lower(raw.trim())
+  if low == "" || low.has_prefix("maj") || low.has_prefix("ion") {
+    Major
+  } else if low == "m" || low.has_prefix("min") || low.has_prefix("aeo") {
+    Minor
+  } else if low.has_prefix("dor") {
+    Dorian
+  } else if low.has_prefix("phr") {
+    Phrygian
+  } else if low.has_prefix("lyd") {
+    Lydian
+  } else if low.has_prefix("mix") {
+    Mixolydian
+  } else if low.has_prefix("loc") {
+    Locrian
+  } else {
+    raise ParseError(line~, message="Unknown mode '\{raw}' in key signature")
+  }
+}
+
+///|
+fn parse_clef_transpose(clef_val : StringView) -> Int32 {
+  let low = ascii_lower(clef_val)
+  if low.has_suffix("+8") {
+    12
+  } else if low.has_suffix("-8") {
+    -12
+  } else if low.has_suffix("+15") {
+    24
+  } else if low.has_suffix("-15") {
+    -24
+  } else {
+    0
+  }
+}
+
+///|
+/// Parse an ABC `K:` key signature field, returning `(KeySignature, optional_transpose)`.
+pub fn parse_key(
+  spec : StringView,
+  line~ : Int32 = 1,
+) -> (KeySignature, Int32?) raise AbcError {
+  let trimmed = spec.trim()
+  if trimmed == "" {
+    return (KeySignature::c_major(), None)
+  }
+  let cur = CharCursor::new(trimmed, line)
+  cur.skip_spaces()
+  // Read first word to check for `none`, `HP`, `Hp`, or key-value-only `K:clef=bass`
+  let start_pos = cur.pos
+  let first_word_sb = StringBuilder()
+  while cur.peek() is Some(ch) && ch != ' ' && ch != '\t' {
+    first_word_sb.write_char(ch)
+    cur.pos += 1
+  }
+  let first_word = first_word_sb.to_string()
+  let first_low = ascii_lower(first_word)
+  let mut key = if first_low == "none" ||
+    first_word == "HP" ||
+    first_word == "Hp" {
+    KeySignature::none()
+  } else if first_word.contains("=") {
+    cur.pos = start_pos
+    KeySignature::c_major()
+  } else {
+    cur.pos = start_pos
+    guard cur.advance() is Some(tonic_ch) &&
+      DiatonicStep::from_abc_char(tonic_ch) is Some((tonic, _)) else {
+      raise ParseError(line~, message="Invalid key tonic in '\{spec}'")
+    }
+    let tonic_accidental = match cur.peek() {
+      Some('#') => {
+        cur.pos += 1
+        1
+      }
+      Some('b') => {
+        cur.pos += 1
+        -1
+      }
+      _ => 0
+    }
+    cur.skip_spaces()
+    // Collect optional mode word if next token has no `=` and is not an explicit accidental (`^`, `_`, `=`)
+    let mode_pos = cur.pos
+    let mode_sb = StringBuilder()
+    while cur.peek() is Some(ch) && is_ascii_alpha(ch) {
+      mode_sb.write_char(ch)
+      cur.pos += 1
+    }
+    let mode_word = mode_sb.to_string()
+    let mode = if cur.peek() is Some('=') {
+      // That word was actually a parameter key like `clef=...` or `transpose=...`!
+      cur.pos = mode_pos
+      Major
+    } else if mode_word == "" {
+      Major
+    } else {
+      let low_mode = ascii_lower(mode_word)
+      if low_mode == "clef" ||
+        low_mode == "transpose" ||
+        low_mode == "octave" ||
+        low_mode == "middle" {
+        cur.pos = mode_pos
+        Major
+      } else if low_mode == "treble" ||
+        low_mode == "bass" ||
+        low_mode == "alto" ||
+        low_mode == "tenor" ||
+        low_mode == "perc" {
+        Major
+      } else {
+        parse_mode_name(mode_word, line)
+      }
+    }
+    KeySignature::new(tonic, tonic_accidental~, mode~)
+  }
+
+  let mut transpose_opt : Int32? = None
+  while !cur.eof() {
+    cur.skip_spaces()
+    if cur.eof() {
+      break
+    }
+    if cur.peek() is Some('^' | '_' | '=') {
+      let acc = cur.parse_accidental_opt()
+      if cur.advance() is Some(step_ch) &&
+        DiatonicStep::from_abc_char(step_ch) is Some((step, _)) &&
+        acc is Some(a) {
+        key = key.with_explicit_accidental(step, a)
+      }
+    } else {
+      let tok_sb = StringBuilder()
+      while cur.peek() is Some(ch) && ch != ' ' && ch != '\t' {
+        tok_sb.write_char(ch)
+        cur.pos += 1
+      }
+      let tok = tok_sb.to_string()
+      if tok.find("=") is Some(eq_idx) {
+        let k = ascii_lower(tok[:eq_idx])
+        let v = tok[eq_idx + 1:]
+        if k == "transpose" || k == "t" {
+          let t = parse_int_strict(v, line, "transpose")
+          transpose_opt = Some(transpose_opt.unwrap_or(0) + t)
+        } else if k == "octave" {
+          let oct = parse_int_strict(v, line, "octave")
+          transpose_opt = Some(transpose_opt.unwrap_or(0) + oct * 12)
+        } else if k == "clef" {
+          let ct = parse_clef_transpose(v)
+          if ct != 0 {
+            transpose_opt = Some(transpose_opt.unwrap_or(0) + ct)
+          }
+        }
+      } else {
+        let ct = parse_clef_transpose(tok)
+        if ct != 0 {
+          transpose_opt = Some(transpose_opt.unwrap_or(0) + ct)
+        }
+      }
+    }
+  }
+  (key, transpose_opt)
+}
+
+///|
+fn parse_key_value_tokens(spec : StringView) -> Array[(String, String)] {
+  let chars : Array[Char] = []
+  for ch in spec {
+    chars.push(ch)
+  }
+  let tokens : Array[String] = []
+  let mut i = 0
+  while i < chars.length() {
+    while i < chars.length() && (chars[i] == ' ' || chars[i] == '\t') {
+      i += 1
+    }
+    if i >= chars.length() {
+      break
+    }
+    let sb = StringBuilder()
+    let mut in_quotes = false
+    while i < chars.length() {
+      let ch = chars[i]
+      if ch == '"' {
+        in_quotes = !in_quotes
+        i += 1
+      } else if (ch == ' ' || ch == '\t') && !in_quotes {
+        break
+      } else {
+        sb.write_char(ch)
+        i += 1
+      }
+    }
+    let tok = sb.to_string()
+    if tok != "" {
+      tokens.push(tok)
+    }
+  }
+  let pairs : Array[(String, String)] = []
+  for tok in tokens {
+    if tok.find("=") is Some(eq_idx) {
+      let k = ascii_lower(tok[:eq_idx])
+      let v = tok[eq_idx + 1:].to_owned()
+      pairs.push((k, v))
+    } else {
+      pairs.push(("", tok))
+    }
+  }
+  pairs
+}
+
+///|
+fn parse_voice_spec(
+  spec : StringView,
+  existing : Map[String, VoiceDef],
+  line : Int32,
+) -> VoiceDef raise AbcError {
+  let pairs = parse_key_value_tokens(spec.trim())
+  guard pairs.get(0) is Some((first_k, first_v)) else {
+    raise ParseError(line~, message="Empty V: voice specification")
+  }
+  let id = if first_k == "" {
+    first_v
+  } else {
+    raise ParseError(
+      line~,
+      message="Voice specification must start with voice ID: '\{spec}'",
+    )
+  }
+  let base = existing.get(id).unwrap_or(VoiceDef::new(id))
+  let mut name = base.name
+  let mut program = base.program
+  let mut channel = base.channel
+  let mut transpose = base.transpose
+  let mut velocity = base.velocity
+  for idx in 1..<pairs.length() {
+    let (k, v) = pairs[idx]
+    if k == "name" || k == "nm" || k == "subname" || k == "snm" {
+      if name is None || k == "name" || k == "nm" {
+        name = Some(v)
+      }
+    } else if k == "program" || k == "instrument" {
+      let p = parse_int_strict(v, line, "voice program")
+      program = Some(p.clamp(min=0, max=127))
+    } else if k == "channel" {
+      let ch = parse_int_strict(v, line, "voice channel")
+      let zero_based = if ch >= 1 { ch - 1 } else { 0 }
+      channel = Some(zero_based.clamp(min=0, max=15))
+    } else if k == "transpose" || k == "t" {
+      transpose = parse_int_strict(v, line, "voice transpose")
+    } else if k == "octave" {
+      transpose += parse_int_strict(v, line, "voice octave") * 12
+    } else if k == "velocity" {
+      let vel = parse_int_strict(v, line, "voice velocity")
+      velocity = Some(vel.clamp(min=1, max=127))
+    } else if k == "clef" {
+      transpose += parse_clef_transpose(v)
+    }
+  }
+  { id, name, program, channel, transpose, velocity, }
+}
+
+///|
+fn dynamic_velocity(symbol : StringView) -> Int32? {
+  match ascii_lower(symbol.trim()) {
+    "pppp" | "ppp" => Some(24)
+    "pp" => Some(36)
+    "p" => Some(50)
+    "mp" => Some(64)
+    "mf" => Some(80)
+    "f" => Some(96)
+    "ff" => Some(112)
+    "fff" | "ffff" => Some(124)
+    "sfz" | "fz" => Some(112)
+    _ => None
+  }
+}
+
+///|
+fn mark_last_element_tied(elements : Array[VoiceElement]) -> Unit {
+  for idx = elements.length() - 1; idx >= 0; idx = idx - 1 {
+    match elements[idx] {
+      Note(n) => {
+        elements[idx] = Note({ ..n, tied: true, })
+        break
+      }
+      Chord(c) => {
+        elements[idx] = Chord({ ..c, tied: true, })
+        break
+      }
+      Annotation(_) | Dynamic(_) => continue
+      _ => break
+    }
+  }
+}
+
+///|
+priv struct TuneBuilder {
+  mut reference : Int32
+  titles : Array[String]
+  mut composer : String?
+  mut meter : Meter
+  mut unit_length : Rat?
+  mut tempo : Tempo
+  mut key : KeySignature
+  mut key_transpose : Int32
+  mut in_body : Bool
+  mut active_voice_id : String
+  voice_order : Array[String]
+  voice_defs : Map[String, VoiceDef]
+  voice_elements : Map[String, Array[VoiceElement]]
+  mut pending_global_program : Int32?
+  mut pending_global_channel : Int32?
+  mut pending_global_transpose : Int32
+  mut pending_global_velocity : Int32?
+}
+
+///|
+fn TuneBuilder::new() -> TuneBuilder {
+  {
+    reference: 1,
+    titles: [],
+    composer: None,
+    meter: Meter::common(),
+    unit_length: None,
+    tempo: Tempo::default(),
+    key: KeySignature::c_major(),
+    key_transpose: 0,
+    in_body: false,
+    active_voice_id: "1",
+    voice_order: [],
+    voice_defs: Map([]),
+    voice_elements: Map([]),
+    pending_global_program: None,
+    pending_global_channel: None,
+    pending_global_transpose: 0,
+    pending_global_velocity: None,
+  }
+}
+
+///|
+fn TuneBuilder::ensure_voice(
+  self : TuneBuilder,
+  id : String,
+) -> Array[VoiceElement] {
+  if !self.voice_defs.contains(id) {
+    let base = VoiceDef::new(id)
+    let def : VoiceDef = {
+      ..base,
+      program: self.pending_global_program,
+      channel: self.pending_global_channel,
+      transpose: self.pending_global_transpose,
+      velocity: self.pending_global_velocity,
+    }
+    self.voice_defs[id] = def
+  }
+  if !self.voice_order.contains(id) {
+    self.voice_order.push(id)
+  }
+  match self.voice_elements.get(id) {
+    Some(arr) => arr
+    None => {
+      let arr : Array[VoiceElement] = []
+      self.voice_elements[id] = arr
+      arr
+    }
+  }
+}
+
+///|
+fn TuneBuilder::apply_midi_directive(
+  self : TuneBuilder,
+  rest : StringView,
+  line : Int32,
+) -> Unit raise AbcError {
+  let parts : Array[String] = []
+  for tok in rest.trim().split(" ") {
+    let t = tok.trim().to_owned()
+    if t != "" {
+      parts.push(t)
+    }
+  }
+  guard parts.get(0) is Some(cmd_raw) else { return }
+  let cmd = ascii_lower(cmd_raw)
+  if cmd == "program" {
+    let prog_opt = if parts.length() >= 3 {
+      Some(parse_int_strict(parts[2], line, "MIDI program"))
+    } else if parts.length() == 2 {
+      Some(parse_int_strict(parts[1], line, "MIDI program"))
+    } else {
+      None
+    }
+    if prog_opt is Some(p) {
+      let clamped = p.clamp(min=0, max=127)
+      if self.in_body {
+        let elems = self.ensure_voice(self.active_voice_id)
+        elems.push(Field(MidiProgram(clamped)))
+      } else if self.voice_defs.get(self.active_voice_id) is Some(vd) {
+        self.voice_defs[self.active_voice_id] = {
+          ..vd,
+          program: Some(clamped),
+        }
+      } else {
+        self.pending_global_program = Some(clamped)
+      }
+    }
+  } else if cmd == "channel" && parts.length() >= 2 {
+    let ch = parse_int_strict(parts[1], line, "MIDI channel")
+    let zero_based = (if ch >= 1 { ch - 1 } else { 0 }).clamp(min=0, max=15)
+    if self.in_body {
+      let elems = self.ensure_voice(self.active_voice_id)
+      elems.push(Field(MidiChannel(zero_based)))
+    } else if self.voice_defs.get(self.active_voice_id) is Some(vd) {
+      self.voice_defs[self.active_voice_id] = {
+        ..vd,
+        channel: Some(zero_based),
+      }
+    } else {
+      self.pending_global_channel = Some(zero_based)
+    }
+  } else if cmd == "transpose" && parts.length() >= 2 {
+    let tr = parse_int_strict(parts[1], line, "MIDI transpose")
+    if self.in_body {
+      let elems = self.ensure_voice(self.active_voice_id)
+      elems.push(Field(MidiTranspose(tr)))
+    } else if self.voice_defs.get(self.active_voice_id) is Some(vd) {
+      self.voice_defs[self.active_voice_id] = { ..vd, transpose: tr, }
+    } else {
+      self.pending_global_transpose = tr
+    }
+  } else if cmd == "velocity" && parts.length() >= 2 {
+    let vel = parse_int_strict(parts[1], line, "MIDI velocity").clamp(
+      min=1,
+      max=127,
+    )
+    if self.in_body {
+      let elems = self.ensure_voice(self.active_voice_id)
+      elems.push(Field(MidiVelocity(vel)))
+    } else if self.voice_defs.get(self.active_voice_id) is Some(vd) {
+      self.voice_defs[self.active_voice_id] = { ..vd, velocity: Some(vel), }
+    } else {
+      self.pending_global_velocity = Some(vel)
+    }
+  }
+}
+
+///|
+fn TuneBuilder::apply_inline_or_body_field(
+  self : TuneBuilder,
+  tag : Char,
+  value : StringView,
+  line : Int32,
+) -> Unit raise AbcError {
+  match tag {
+    'K' => {
+      let (k, tr) = parse_key(value, line~)
+      let elems = self.ensure_voice(self.active_voice_id)
+      elems.push(Field(Key(k, transpose=tr)))
+    }
+    'M' => {
+      let m = parse_meter(value, line~)
+      let elems = self.ensure_voice(self.active_voice_id)
+      elems.push(Field(Meter(m)))
+    }
+    'L' => {
+      let l = parse_unit_length(value, line~)
+      let elems = self.ensure_voice(self.active_voice_id)
+      elems.push(Field(UnitLength(l)))
+    }
+    'Q' => {
+      let q = parse_tempo(value, line~)
+      let elems = self.ensure_voice(self.active_voice_id)
+      elems.push(Field(Tempo(q)))
+    }
+    'V' => {
+      let vd = parse_voice_spec(value, self.voice_defs, line)
+      self.voice_defs[vd.id] = vd
+      ignore(self.ensure_voice(vd.id))
+      self.active_voice_id = vd.id
+    }
+    'I' => {
+      let trimmed = value.trim()
+      if ascii_lower(trimmed).has_prefix("midi ") {
+        self.apply_midi_directive(trimmed[5:], line)
+      }
+    }
+    'T' => self.titles.push(value.trim().to_owned())
+    _ => ()
+  }
+}
+
+///|
+fn TuneBuilder::parse_body_chunk(
+  self : TuneBuilder,
+  chunk : StringView,
+  line : Int32,
+) -> Unit raise AbcError {
+  let cur = CharCursor::new(chunk, line)
+  while !cur.eof() {
+    cur.skip_spaces()
+    guard cur.peek() is Some(ch) else { break }
+    match ch {
+      // Backtick is used as visual beam separator in ABC (`A2`B2`), ignored musically
+      '`' => cur.pos += 1
+      // Slur open or Tuplet `(p[:q[:r]]`
+      '(' => {
+        cur.pos += 1
+        if cur.peek() is Some(d) && d >= '2' && d <= '9' {
+          let p = cur.parse_uint_opt().unwrap_or(3)
+          let mut q : Int32? = None
+          let mut r : Int32? = None
+          if cur.peek() is Some(':') {
+            cur.pos += 1
+            q = cur.parse_uint_opt()
+            if cur.peek() is Some(':') {
+              cur.pos += 1
+              r = cur.parse_uint_opt()
+            }
+          }
+          self.ensure_voice(self.active_voice_id).push(Tuplet({ p, q, r, }))
+        }
+      }
+      ')' => cur.pos += 1
+      // Standalone tie `-`
+      '-' => {
+        cur.pos += 1
+        mark_last_element_tied(self.ensure_voice(self.active_voice_id))
+      }
+      // Broken rhythm `>`, `>>`, `<`, `<<`
+      '>' | '<' => {
+        let dir = if ch == '>' { DottedLeft } else { DottedRight }
+        let mut dots = 0
+        while cur.peek() is Some(c2) && c2 == ch {
+          dots += 1
+          cur.pos += 1
+        }
+        self.ensure_voice(self.active_voice_id).push(BrokenRhythm(dir~, dots~))
+      }
+      // Bar lines, repeat signs, and attached voltas (`|`, `||`, `|:`, `:|`, `::`, `:|2`, `|1`)
+      '|' | ':' => {
+        let bar_sb = StringBuilder()
+        while cur.peek() is Some(bc) && (bc == '|' || bc == ':' || bc == ']') {
+          bar_sb.write_char(bc)
+          cur.pos += 1
+        }
+        let bar_tok = bar_sb.to_string()
+        let elems = self.ensure_voice(self.active_voice_id)
+        elems.push(BarLine)
+        if bar_tok.has_prefix(":") {
+          elems.push(RepeatEnd)
+        }
+        if bar_tok.has_suffix(":") {
+          elems.push(RepeatStart)
+        }
+        if cur.peek() is Some(d) && d >= '1' && d <= '9' {
+          let nums = cur.parse_ending_numbers()
+          if nums.length() > 0 {
+            elems.push(Ending(nums))
+          }
+        }
+      }
+      // `[` -> inline field `[K:G]`, thick barline `[|`, ending `[1`, or chord `[CEG]`
+      '[' =>
+        if cur.peek_at(1) is Some(tag) &&
+          is_ascii_alpha(tag) &&
+          cur.peek_at(2) is Some(':') {
+          // Inline field `[X:...]`
+          cur.pos += 3
+          let val_sb = StringBuilder()
+          while cur.peek() is Some(ic) && ic != ']' {
+            val_sb.write_char(ic)
+            cur.pos += 1
+          }
+          guard cur.peek() is Some(']') else {
+            raise ParseError(
+              line~,
+              message="Unclosed inline field '[\{tag}:...'",
+            )
+          }
+          cur.pos += 1
+          self.apply_inline_or_body_field(tag, val_sb.to_string(), line)
+        } else if cur.peek_at(1) is Some('|' | ']') {
+          // Thick barline `[|`, `[|:`, `[]`
+          cur.pos += 1
+          let bar_sb = StringBuilder()
+          while cur.peek() is Some(bc) && (bc == '|' || bc == ':' || bc == ']') {
+            bar_sb.write_char(bc)
+            cur.pos += 1
+          }
+          let bar_tok = bar_sb.to_string()
+          let elems = self.ensure_voice(self.active_voice_id)
+          elems.push(BarLine)
+          if bar_tok.has_suffix(":") {
+            elems.push(RepeatStart)
+          }
+          if cur.peek() is Some(d) && d >= '1' && d <= '9' {
+            let nums = cur.parse_ending_numbers()
+            if nums.length() > 0 {
+              elems.push(Ending(nums))
+            }
+          }
+        } else if cur.peek_at(1) is Some(d) && d >= '1' && d <= '9' {
+          // Volta ending `[1`, `[2`, `[1,3`
+          cur.pos += 1
+          let nums = cur.parse_ending_numbers()
+          if nums.length() > 0 {
+            self.ensure_voice(self.active_voice_id).push(Ending(nums))
+          }
+        } else {
+          // Chord `[CEG]2-`
+          cur.pos += 1
+          let notes : Array[NoteSpec] = []
+          let mut closed = false
+          while !cur.eof() {
+            cur.skip_spaces()
+            guard cur.peek() is Some(cc) else { break }
+            if cc == ']' {
+              cur.pos += 1
+              closed = true
+              break
+            } else if cc == '!' || cc == '+' {
+              let delim = cc
+              cur.pos += 1
+              while cur.peek() is Some(dc) && dc != delim {
+                cur.pos += 1
+              }
+              if cur.peek() is Some(_) {
+                cur.pos += 1
+              }
+            } else if cc == '.' || cc == '~' {
+              cur.pos += 1
+            } else {
+              notes.push(cur.parse_note())
+            }
+          }
+          if !closed {
+            raise ParseError(line~, message="Unclosed chord '['")
+          }
+          if notes.length() == 0 {
+            raise ParseError(line~, message="Empty chord '[]'")
+          }
+          let duration = cur.parse_duration_multiplier()
+          let tied = if cur.peek() is Some('-') {
+            cur.pos += 1
+            true
+          } else {
+            false
+          }
+          self
+          .ensure_voice(self.active_voice_id)
+          .push(Chord({ notes, duration, tied, }))
+        }
+      // Grace notes `{g}`, `{/ag}`
+      '{' => {
+        cur.pos += 1
+        let pitches : Array[PitchSpec] = []
+        let mut closed = false
+        while !cur.eof() {
+          cur.skip_spaces()
+          guard cur.peek() is Some(gc) else { break }
+          if gc == '}' {
+            cur.pos += 1
+            closed = true
+            break
+          } else if gc == '/' {
+            cur.pos += 1
+          } else {
+            let p = cur.parse_pitch()
+            ignore(cur.parse_duration_multiplier())
+            pitches.push(p)
+          }
+        }
+        if !closed {
+          raise ParseError(line~, message="Unclosed grace note '{'")
+        }
+        if pitches.length() > 0 {
+          self.ensure_voice(self.active_voice_id).push(GraceNotes(pitches))
+        }
+      }
+      // Chord symbol or text annotation `"Am7"`, `"^fine"`
+      '"' => {
+        cur.pos += 1
+        let ann_sb = StringBuilder()
+        while cur.peek() is Some(ac) && ac != '"' {
+          if ac == '\\' && cur.peek_at(1) is Some(escaped) {
+            ann_sb.write_char(escaped)
+            cur.pos += 2
+          } else {
+            ann_sb.write_char(ac)
+            cur.pos += 1
+          }
+        }
+        guard cur.peek() is Some('"') else {
+          raise ParseError(line~, message="Unclosed quoted annotation")
+        }
+        cur.pos += 1
+        self
+        .ensure_voice(self.active_voice_id)
+        .push(Annotation(ann_sb.to_string()))
+      }
+      // Long decoration `!f!`, `!trill!`, `+mf+`
+      '!' | '+' => {
+        let delim = ch
+        cur.pos += 1
+        let dec_sb = StringBuilder()
+        while cur.peek() is Some(dc) && dc != delim {
+          dec_sb.write_char(dc)
+          cur.pos += 1
+        }
+        guard cur.peek() is Some(_) else {
+          raise ParseError(line~, message="Unclosed decoration '\{delim}'")
+        }
+        cur.pos += 1
+        if dynamic_velocity(dec_sb.to_string()) is Some(vel) {
+          self.ensure_voice(self.active_voice_id).push(Dynamic(vel))
+        }
+      }
+      // Rests `z`, `x` (single-note rests) and `Z`, `X` (multi-measure rests)
+      'z' | 'x' => {
+        cur.pos += 1
+        let duration = cur.parse_duration_multiplier()
+        self
+        .ensure_voice(self.active_voice_id)
+        .push(Rest(duration~, multi_measure=false))
+      }
+      'Z' | 'X' => {
+        cur.pos += 1
+        let measures = cur.parse_uint_opt().unwrap_or(1)
+        let count = if measures <= 0 { 1 } else { measures }
+        self
+        .ensure_voice(self.active_voice_id)
+        .push(Rest(duration=Rat::from_int(count), multi_measure=true))
+      }
+      // Spacer `y` (typesetting only, zero musical duration)
+      'y' => {
+        cur.pos += 1
+        ignore(cur.parse_duration_multiplier())
+      }
+      // Single-char ABC decorations (`~`, `.`, `H`, `L`, `M`, `O`, `P`, `S`, `T`, `u`, `v`)
+      '~' | '.' | 'H' | 'L' | 'M' | 'O' | 'P' | 'S' | 'T' | 'u' | 'v' =>
+        cur.pos += 1
+      // Slashes or stray `&` overlay ignored or error? Raise clear error on unknown chars
+      _ =>
+        if ch == '^' ||
+          ch == '_' ||
+          ch == '=' ||
+          DiatonicStep::from_abc_char(ch) is Some(_) {
+          let note = cur.parse_note()
+          self.ensure_voice(self.active_voice_id).push(Note(note))
+        } else {
+          raise ParseError(
+            line~,
+            message="Unexpected character '\{ch}' in ABC tune body",
+          )
+        }
+    }
+  }
+}
+
+///|
+fn TuneBuilder::build(self : TuneBuilder) -> AbcTune {
+  let resolved_unit = match self.unit_length {
+    Some(l) => l
+    None => self.meter.default_unit_length()
+  }
+  let voices : Array[VoiceStream] = []
+  for id in self.voice_order {
+    let def = self.voice_defs.get(id).unwrap_or(VoiceDef::new(id))
+    let elements = self.voice_elements.get(id).unwrap_or([])
+    voices.push({ def, elements, })
+  }
+  if voices.length() == 0 {
+    voices.push({ def: VoiceDef::new("1"), elements: [], })
+  }
+  {
+    reference: self.reference,
+    titles: self.titles,
+    composer: self.composer,
+    meter: self.meter,
+    unit_length: resolved_unit,
+    tempo: self.tempo,
+    key: self.key,
+    key_transpose: self.key_transpose,
+    voices,
+  }
+}
+
+///|
+fn is_field_line(line : StringView) -> (Char, StringView)? {
+  let mut i = 0
+  let mut first : Char? = None
+  let mut second : Char? = None
+  for ch in line {
+    if i == 0 {
+      first = Some(ch)
+    } else if i == 1 {
+      second = Some(ch)
+      break
+    }
+    i += 1
+  }
+  match (first, second) {
+    (Some(tag), Some(':')) if is_ascii_alpha(tag) => Some((tag, line[2:]))
+    _ => None
+  }
+}
+
+///|
+/// Parse all ABC tunes contained in `source` (supports single tunes, headerless
+/// snippets, and multi-tune `.abc` tune books separated by blank lines or `X:`).
+pub fn parse_abc_all(source : String) -> Array[AbcTune] raise AbcError {
+  let tunes : Array[AbcTune] = []
+  let mut current : TuneBuilder? = None
+  let mut file_program : Int32? = None
+  let mut file_channel : Int32? = None
+  let mut file_transpose = 0
+  let mut file_velocity : Int32? = None
+  let mut continued_body = StringBuilder()
+  let mut continued_line = 1
+  let mut has_continuation = false
+
+  let raw_lines : Array[String] = []
+  for part in source.split("\n") {
+    raw_lines.push(part.to_owned())
+  }
+
+  for idx, raw in raw_lines {
+    let line_no = idx + 1
+    let trimmed_raw = raw.trim()
+
+    // Handle `%%MIDI ...` directives before comment stripping
+    if ascii_lower(trimmed_raw).has_prefix("%%midi ") {
+      let rest = trimmed_raw[7:]
+      match current {
+        Some(tb) => tb.apply_midi_directive(rest, line_no)
+        None => {
+          let tmp = TuneBuilder::new()
+          tmp.apply_midi_directive(rest, line_no)
+          file_program = tmp.pending_global_program
+          file_channel = tmp.pending_global_channel
+          file_transpose = tmp.pending_global_transpose
+          file_velocity = tmp.pending_global_velocity
+        }
+      }
+      continue
+    }
+    // Skip any other `%%` stylesheet directive or `%` pure comment line
+    if trimmed_raw.has_prefix("%") {
+      continue
+    }
+
+    let (cleaned, continues) = strip_comment_and_continuation(raw)
+    if cleaned == "" {
+      if has_continuation {
+        if current is Some(tb) {
+          tb.parse_body_chunk(continued_body.to_string(), continued_line)
+        }
+        continued_body = StringBuilder()
+        has_continuation = false
+      }
+      // Blank line ends the current tune if one is active
+      if current is Some(tb) {
+        tunes.push(tb.build())
+        current = None
+      }
+      continue
+    }
+
+    if has_continuation {
+      continued_body.write_char(' ')
+      continued_body.write_string(cleaned)
+      if !continues {
+        if current is Some(tb) {
+          tb.parse_body_chunk(continued_body.to_string(), continued_line)
+        }
+        continued_body = StringBuilder()
+        has_continuation = false
+      }
+      continue
+    }
+
+    if is_field_line(cleaned) is Some((tag, val)) {
+      if tag == 'X' {
+        if current is Some(prev_tb) {
+          tunes.push(prev_tb.build())
+        }
+        let tb = TuneBuilder::new()
+        tb.pending_global_program = file_program
+        tb.pending_global_channel = file_channel
+        tb.pending_global_transpose = file_transpose
+        tb.pending_global_velocity = file_velocity
+        let cur = CharCursor::new(val.trim(), line_no)
+        tb.reference = cur.parse_uint_opt().unwrap_or(1)
+        current = Some(tb)
+        continue
+      }
+
+      let tb = match current {
+        Some(existing) => existing
+        None => {
+          let fresh = TuneBuilder::new()
+          fresh.pending_global_program = file_program
+          fresh.pending_global_channel = file_channel
+          fresh.pending_global_transpose = file_transpose
+          fresh.pending_global_velocity = file_velocity
+          current = Some(fresh)
+          fresh
+        }
+      }
+
+      if !tb.in_body {
+        match tag {
+          'T' => tb.titles.push(val.trim().to_owned())
+          'C' => tb.composer = Some(val.trim().to_owned())
+          'M' => tb.meter = parse_meter(val, line=line_no)
+          'L' => tb.unit_length = Some(parse_unit_length(val, line=line_no))
+          'Q' => tb.tempo = parse_tempo(val, line=line_no)
+          'V' => {
+            let vd = parse_voice_spec(val, tb.voice_defs, line_no)
+            tb.voice_defs[vd.id] = vd
+            ignore(tb.ensure_voice(vd.id))
+            tb.active_voice_id = vd.id
+          }
+          'K' => {
+            let (k, tr) = parse_key(val, line=line_no)
+            tb.key = k
+            tb.key_transpose = tr.unwrap_or(0)
+            tb.in_body = true
+          }
+          'I' => {
+            let trimmed_v = val.trim()
+            if ascii_lower(trimmed_v).has_prefix("midi ") {
+              tb.apply_midi_directive(trimmed_v[5:], line_no)
+            }
+          }
+          _ => ()
+        }
+      } else {
+        tb.apply_inline_or_body_field(tag, val, line_no)
+      }
+    } else {
+      let tb = match current {
+        Some(existing) => existing
+        None => {
+          let fresh = TuneBuilder::new()
+          fresh.pending_global_program = file_program
+          fresh.pending_global_channel = file_channel
+          fresh.pending_global_transpose = file_transpose
+          fresh.pending_global_velocity = file_velocity
+          current = Some(fresh)
+          fresh
+        }
+      }
+      tb.in_body = true
+      if continues {
+        continued_body = StringBuilder()
+        continued_body.write_string(cleaned)
+        continued_line = line_no
+        has_continuation = true
+      } else {
+        tb.parse_body_chunk(cleaned, line_no)
+      }
+    }
+  }
+
+  if has_continuation {
+    if current is Some(tb) {
+      tb.parse_body_chunk(continued_body.to_string(), continued_line)
+    }
+  }
+  if current is Some(tb) {
+    tunes.push(tb.build())
+  }
+  tunes
+}
+
+///|
+/// Parse the first ABC tune in `source`.
+pub fn parse_abc(source : String) -> AbcTune raise AbcError {
+  let tunes = parse_abc_all(source)
+  guard tunes.get(0) is Some(first) else {
+    raise ParseError(line=1, message="No ABC tune found in input")
+  }
+  first
+}

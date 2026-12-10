@@ -1,0 +1,76 @@
+///|
+/// Compile an ABC notation string into an in-memory `MidiFile`.
+///
+/// Use `tune_index` (`0`-based) to select a specific tune from a multi-tune `.abc` file.
+///
+/// # Example
+/// ```mbt check
+/// test {
+///   let abc =
+///     #|X:1
+///     #|T:C Major Triad
+///     #|M:4/4
+///     #|L:1/4
+///     #|K:C
+///     #|C E G [CEG] |
+///   let midi = @abc2midi.compile_abc_to_midi(abc)
+///   inspect(midi.tracks.length(), content="2")
+///   inspect(midi.tracks[1].notes.length(), content="6")
+/// }
+/// ```
+pub fn compile_abc_to_midi(
+  source : String,
+  tune_index~ : Int32 = 0,
+  ticks_per_quarter~ : Int32 = 480,
+  default_program~ : Int32 = 0,
+  default_velocity~ : Int32 = 80,
+  global_transpose~ : Int32 = 0,
+) -> MidiFile raise AbcError {
+  let tunes = parse_abc_all(source)
+  if tunes.length() == 0 {
+    raise ParseError(line=1, message="No ABC tune found in input")
+  }
+  guard tunes.get(tune_index) is Some(tune) else {
+    raise CompileError(
+      message="Tune index \{tune_index} out of range (found \{tunes.length()} tunes)",
+    )
+  }
+  compile_tune_to_midi(
+    tune,
+    ticks_per_quarter~,
+    default_program~,
+    default_velocity~,
+    global_transpose~,
+  )
+}
+
+///|
+/// Compile an ABC notation string directly into Standard MIDI File (`.mid`) binary bytes.
+///
+/// # Example
+/// ```mbt check
+/// test {
+///   let bytes = @abc2midi.compile_abc_to_midi_bytes("K:C\nC D E F | G4 |")
+///   let summary = @abc2midi.inspect_midi_bytes(bytes)
+///   inspect(summary.note_on_count, content="5")
+///   inspect(summary.note_off_count, content="5")
+/// }
+/// ```
+pub fn compile_abc_to_midi_bytes(
+  source : String,
+  tune_index~ : Int32 = 0,
+  ticks_per_quarter~ : Int32 = 480,
+  default_program~ : Int32 = 0,
+  default_velocity~ : Int32 = 80,
+  global_transpose~ : Int32 = 0,
+) -> Bytes raise AbcError {
+  let midi = compile_abc_to_midi(
+    source,
+    tune_index~,
+    ticks_per_quarter~,
+    default_program~,
+    default_velocity~,
+    global_transpose~,
+  )
+  midi.to_bytes()
+}

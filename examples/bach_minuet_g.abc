@@ -1,0 +1,19 @@
+X:1
+T:Minuet in G Major (BWV Anh. 114)
+C:Christian Petzold / J.S. Bach Notebook
+M:3/4
+L:1/8
+Q:1/4=116
+V:1 name="Right Hand" program=6 velocity=86
+V:2 name="Left Hand" clef=bass program=6 velocity=74
+K:G
+V:1
+|: d2 GABC | d2 G2 G2 | e2 cdef | g2 G2 G2 |
+   c2 dcBA | B2 cBAG | F2 GABG |1 A6 :|2 A6 |
+|: B2 GABG | A2 D2 D2 | B2 GABG | ^c4 Bc |
+   d2 =c2 B2 | A2 G2 F2 | G2 {B}A2 F2 | G6 :|
+V:2
+|: [G,B,D]4 A,2 | B,4 G,2 | C6 | B,2 A,G, A,B, |
+   A,4 F,2 | G,4 E,2 | D,2 B,,2 G,,2 |1 D,2 C,B,, A,,G,, :|2 D,2 A,,2 D,,2 |
+|: G,4 E,2 | F,4 D,2 | G,4 E,2 | A,,2 B,,^C, D,E, |
+   F,4 G,2 | C,4 D,2 | B,,2 C,2 D,2 | G,2 D,2 G,,2 :|
