@@ -44,7 +44,7 @@ fn format_duration(seconds : Double) -> String {
 async fn main {
   let cmd = @argparse.Command(
     "abc2midi",
-    version="0.1.0",
+    version="0.2.0",
     about="Compile ABC music notation (.abc) into playable Standard MIDI Files (.mid)",
     arg_required_else_help=true,
     flags=[
@@ -65,6 +65,16 @@ async fn main {
         short='i',
         long="info",
         about="Print detailed MIDI track, note, and tempo summary",
+      ),
+      FlagArg(
+        "no-gchord",
+        long="no-gchord",
+        about="Disable automatic guitar chord (GChord) accompaniment synthesis",
+      ),
+      FlagArg(
+        "no-stress",
+        long="no-stress",
+        about="Disable metrical strong/weak beat velocity stress",
       ),
     ],
     options=[
@@ -89,11 +99,23 @@ async fn main {
         about="Default General MIDI instrument 0-127 (0=Piano, 40=Violin, 73=Flute)",
       ),
       OptionArg(
+        "gchord-program",
+        long="gchord-program",
+        default_values=["0"],
+        about="Default General MIDI instrument for GChord accompaniment (default: 0=Piano, 24=Guitar)",
+      ),
+      OptionArg(
         "velocity",
         short='v',
         long="velocity",
         default_values=["80"],
         about="Default MIDI note velocity 1-127 (default: 80)",
+      ),
+      OptionArg(
+        "gate",
+        long="gate",
+        default_values=["92"],
+        about="Normal detached note gate percentage 10-100 (default: 92; slurs play 100%, staccato 50%)",
       ),
       OptionArg(
         "transpose",
@@ -149,9 +171,13 @@ async fn main {
   }
 
   let default_program = get_int_option(matches, "program", 0)
+  let gchord_program = get_int_option(matches, "gchord-program", 0)
   let default_velocity = get_int_option(matches, "velocity", 80)
+  let normal_gate_percent = get_int_option(matches, "gate", 92)
   let global_transpose = get_int_option(matches, "transpose", 0)
   let ticks_per_quarter = get_int_option(matches, "ppq", 480)
+  let gchord = !matches.flags.get("no-gchord").unwrap_or(false)
+  let beat_stress = !matches.flags.get("no-stress").unwrap_or(false)
   let show_info = matches.flags.get("info").unwrap_or(false)
   let compile_all = matches.flags.get("all").unwrap_or(false)
 
@@ -165,6 +191,10 @@ async fn main {
         default_program~,
         default_velocity~,
         global_transpose~,
+        gchord~,
+        gchord_program~,
+        beat_stress~,
+        normal_gate_percent~,
       ) catch {
         err => {
           println("\{err}")
@@ -210,6 +240,10 @@ async fn main {
     default_program~,
     default_velocity~,
     global_transpose~,
+    gchord~,
+    gchord_program~,
+    beat_stress~,
+    normal_gate_percent~,
   ) catch {
     err => {
       println("\{err}")
@@ -240,7 +274,7 @@ async fn main {
       "  Format: SMF Format \{summary.format}, \{summary.ticks_per_quarter} ticks/quarter",
     )
     println(
-      "  Tracks: \{summary.track_count} (1 conductor + \{tune.voices.length()} voice(s))",
+      "  Tracks: \{summary.track_count} (1 conductor + \{midi.tracks.length() - 1} performance track(s))",
     )
     for t_idx in 1..<midi.tracks.length() {
       let trk = midi.tracks[t_idx]

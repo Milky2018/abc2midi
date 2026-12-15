@@ -23,6 +23,18 @@ fn durations_of_voice(
 }
 
 ///|
+fn velocities_of_voice(
+  midi : @abc2midi.MidiFile,
+  voice_track_idx : Int32,
+) -> Array[Int32] {
+  let out : Array[Int32] = []
+  for n in midi.tracks[voice_track_idx].notes {
+    out.push(n.velocity)
+  }
+  out
+}
+
+///|
 test "pitches, octaves, and circle-of-fifths key signatures" {
   let octaves_abc =
     #|K:C
@@ -53,10 +65,6 @@ test "bar-local accidental memory, octave scoping, and barline reset" {
     #|K:G
     #|=F F ^c c | F c | ^F f F f |
   let midi = @abc2midi.compile_abc_to_midi(abc)
-  // Bar 1: =F (65), F remembers 65, ^c (73), c remembers 73
-  // Bar 2: reset to G major -> F is F#4 (66), c is C5 (72)
-  // Bar 3: ^F (66), f in octave 5 is unaffected and uses G major f#5 (78);
-  //        let's test in K:C for strict octave scoping too:
   assert_eq(pitches_of_voice(midi, 1), [65, 65, 73, 73, 66, 72, 66, 78, 66, 78])
 
   let oct_scope = @abc2midi.compile_abc_to_midi("K:C\n^F f F | F |")
@@ -65,21 +73,25 @@ test "bar-local accidental memory, octave scoping, and barline reset" {
 
 ///|
 test "meter default L, durations, broken rhythms, tuplets, and multi-measure rests" {
-  // M:2/4 (< 3/4) defaults L: to 1/16 (120 ticks at 480 PPQ)
-  let m_short = @abc2midi.compile_abc_to_midi("M:2/4\nK:C\nC D E F |")
+  // M:2/4 (< 3/4) defaults L: to 1/16 (120 ticks at 480 PPQ when gate=100%)
+  let m_short = @abc2midi.compile_abc_to_midi(
+    "M:2/4\nK:C\nC D E F |",
+    normal_gate_percent=100,
+  )
   assert_eq(durations_of_voice(m_short, 1), [120, 120, 120, 120])
 
   // M:4/4 (>= 3/4) defaults L: to 1/8 (240 ticks at 480 PPQ)
   let m_common = @abc2midi.compile_abc_to_midi(
     "M:4/4\nK:C\nC2 C/ C// C3/2 | Z2 | G4 |",
+    normal_gate_percent=100,
   )
   assert_eq(durations_of_voice(m_common, 1), [480, 120, 60, 360, 960])
-  // Z2 in 4/4 advances 2 full bars = 2 * 1920 = 3840 ticks after the first 1020 ticks
   assert_eq(m_common.tracks[1].notes[4].start_tick, 1020 + 3840)
 
   // Broken rhythms: `>` (3/2, 1/2), `>>` (7/4, 1/4), `<` (1/2, 3/2) with L:1/4 (480 ticks)
   let broken = @abc2midi.compile_abc_to_midi(
     "M:4/4\nL:1/4\nK:C\nC > D E >> F | G < A B2 |",
+    normal_gate_percent=100,
   )
   assert_eq(durations_of_voice(broken, 1), [720, 240, 840, 120, 240, 720, 960])
 
@@ -87,13 +99,13 @@ test "meter default L, durations, broken rhythms, tuplets, and multi-measure res
   // Plus (7:4:7 septuplet verifying zero cumulative rational drift!
   let tuplets = @abc2midi.compile_abc_to_midi(
     "M:4/4\nL:1/8\nK:C\n(3CDE (7:4:7CDEFGAB c2 |",
+    normal_gate_percent=100,
   )
   let notes = tuplets.tracks[1].notes
   assert_eq(
     [notes[0].duration_ticks, notes[1].duration_ticks, notes[2].duration_ticks],
     [160, 160, 160],
   )
-  // Final note `c2` must start at exact tick 480 + 960 = 1440 despite 7-tuplet!
   assert_eq(notes[10].start_tick, 1440)
   assert_eq(notes[10].duration_ticks, 480)
 }
@@ -103,6 +115,7 @@ test "ties across bars, cross-bar accidental carry, chords, and grace notes" {
   // Multi-bar tie + cross-bar accidental tie (`^F2- | F2` in C major keeps F#4 = 66)
   let ties = @abc2midi.compile_abc_to_midi(
     "M:4/4\nL:1/4\nK:C\nC2- C2- | C2 ^F2- | F2 G2 |",
+    normal_gate_percent=100,
   )
   let t_notes = ties.tracks[1].notes
   assert_eq(t_notes.length(), 3)
@@ -119,9 +132,10 @@ test "ties across bars, cross-bar accidental carry, chords, and grace notes" {
     (67, 4800, 960),
   )
 
-  // Partial chord tie `[CE-G]2 [B,EG]2` -> E4 sustains across both chords (1920 ticks), outer voices re-strike
+  // Partial chord tie `[CE-G]2 [B,EG]2` -> E4 sustains across both chords (1920 ticks)
   let chord_tie = @abc2midi.compile_abc_to_midi(
     "M:4/4\nL:1/4\nK:C\n[CE-G]2 [B,EG]2 |",
+    normal_gate_percent=100,
   )
   let c_notes = chord_tie.tracks[1].notes
   assert_eq(c_notes.length(), 5)
@@ -145,15 +159,12 @@ test "ties across bars, cross-bar accidental carry, chords, and grace notes" {
 
 ///|
 test "repeats, double repeat ::, and 1st/2nd/3rd volta endings" {
-  // Simple repeat + double repeat `::`
   let rep1 = @abc2midi.compile_abc_to_midi("L:1/4\nK:C\nC :: D :|")
   assert_eq(pitches_of_voice(rep1, 1), [60, 60, 62, 62])
 
-  // 1st and 2nd endings `|: C |1 D :|2 E |]` -> C D C E
   let rep2 = @abc2midi.compile_abc_to_midi("L:1/4\nK:C\n|: C |1 D :|2 E |]")
   assert_eq(pitches_of_voice(rep2, 1), [60, 62, 60, 64])
 
-  // Compound endings `|: C |1,3 D :|2 E :| F` -> C D C E C D F
   let rep3 = @abc2midi.compile_abc_to_midi(
     "L:1/4\nK:C\n|: C |1,3 D :|2 E :| F |]",
   )
@@ -161,8 +172,165 @@ test "repeats, double repeat ::, and 1st/2nd/3rd volta endings" {
 }
 
 ///|
+test "legato slurs, staccato, portato, staccatissimo, tenuto, and fermata tempo hold" {
+  // L:1/4 = 480 ticks, default normal_gate_percent = 92 (442 ticks):
+  // (C D E): C & D connect 100% legato (480), E lifts at slur end (442)
+  // .F: staccato 50% (240)
+  // !wedge!G: staccatissimo 25% (120)
+  // !tenuto!A: tenuto 100% (480)
+  // (.B .c): B is portato 72% (346), c is slur-end staccato 50% (240)
+  let abc =
+    #|M:4/4
+    #|L:1/4
+    #|K:C
+    #|(C D E) .F | !wedge!G !tenuto!A (.B .c) |
+  let midi = @abc2midi.compile_abc_to_midi(abc)
+  assert_eq(durations_of_voice(midi, 1), [
+    480, 480, 442, 240, 120, 480, 346, 240,
+  ])
+
+  // Fermata stretches real playback duration via conductor tempo hold without shifting ticks
+  let plain = @abc2midi.compile_abc_to_midi(
+    "M:4/4\nL:1/4\nQ:1/4=120\nK:C\nC4 |",
+  )
+  let held = @abc2midi.compile_abc_to_midi(
+    "M:4/4\nL:1/4\nQ:1/4=120\nK:C\n!fermata!C4 |",
+  )
+  assert_true(held.duration_seconds() > plain.duration_seconds() + 1.0)
+}
+
+///|
+test "diatonic trill, mordent, turn, Irish roll, and arpeggiated chord expansion" {
+  // In K:G (F#), !trill!E2 must trill between E4 (64) and diatonic F#4 (66), NOT F4 (65),
+  // and keep the next note `G2` locked at start_tick = 960!
+  let trill_midi = @abc2midi.compile_abc_to_midi(
+    "M:4/4\nL:1/4\nK:G\n!trill!E2 G2 |",
+  )
+  let tr_notes = trill_midi.tracks[1].notes
+  assert_true(tr_notes.length() >= 8)
+  assert_eq(tr_notes[0].pitch, 64)
+  assert_eq(tr_notes[1].pitch, 66)
+  assert_eq(tr_notes[2].pitch, 64)
+  let last_note = tr_notes[tr_notes.length() - 1]
+  assert_eq(last_note.pitch, 67)
+  assert_eq(last_note.start_tick, 960)
+
+  // Authentic 5-note Celtic roll `~G3` in K:G (6/8, L:1/8): G4 -> A4 cut -> G4 -> F#4 tap -> G4
+  let roll_midi = @abc2midi.compile_abc_to_midi("M:6/8\nL:1/8\nK:G\n~G3 A3 |")
+  assert_eq(pitches_of_voice(roll_midi, 1), [67, 69, 67, 66, 67, 69])
+
+  // Lower mordent `M`, upper mordent `P`, and `!turn!`
+  let orn_midi = @abc2midi.compile_abc_to_midi(
+    "M:4/4\nL:1/4\nK:C\nMc Pc !turn!c2 |",
+  )
+  assert_eq(pitches_of_voice(orn_midi, 1), [
+    72, 71, 72, 72, 74, 72, 74, 72, 71, 72,
+  ])
+
+  // Arpeggio `!arpeggio![cGEC]2` rolls upward from lowest pitch C4(60)->E4(64)->G4(67)->C5(72)
+  let arp_midi = @abc2midi.compile_abc_to_midi(
+    "M:4/4\nL:1/4\nK:C\n!arpeggio![cGEC]2 |",
+  )
+  let arp_notes = arp_midi.tracks[1].notes
+  assert_eq(arp_notes.length(), 4)
+  assert_eq(pitches_of_voice(arp_midi, 1), [60, 64, 67, 72])
+  assert_true(arp_notes[0].start_tick < arp_notes[1].start_tick)
+  assert_true(arp_notes[1].start_tick < arp_notes[2].start_tick)
+  assert_true(arp_notes[2].start_tick < arp_notes[3].start_tick)
+}
+
+///|
+test "metrical beat stress across 4/4, 3/4, 6/8, accents, and pickup anacrusis bars" {
+  // 4/4 strong-weak-medium-weak (+12, -3, +6, -3 around base 80) + !accent! (+18)
+  let m44 = @abc2midi.compile_abc_to_midi(
+    "M:4/4\nL:1/4\nK:C\nC D E F | C !accent!D E F |",
+    default_velocity=80,
+  )
+  assert_eq(velocities_of_voice(m44, 1), [92, 77, 86, 77, 92, 95, 86, 77])
+
+  // 3/4 waltz lilt (+12, -4, -6)
+  let m34 = @abc2midi.compile_abc_to_midi(
+    "M:3/4\nL:1/4\nK:C\nC D E |",
+    default_velocity=80,
+  )
+  assert_eq(velocities_of_voice(m34, 1), [92, 76, 74])
+
+  // 6/8 compound jig pulse (+12, -4, -4, +5, -4, -4)
+  let m68 = @abc2midi.compile_abc_to_midi(
+    "M:6/8\nL:1/8\nK:C\nC D E F G A |",
+    default_velocity=80,
+  )
+  assert_eq(velocities_of_voice(m68, 1), [92, 76, 76, 85, 76, 76])
+
+  // Pickup (anacrusis) bar: `G | c2 B2 |` in 4/4 -> `G` is Beat 4 upbeat (77), `c2` is Beat 1 downbeat (92)!
+  let pickup = @abc2midi.compile_abc_to_midi(
+    "M:4/4\nL:1/4\nK:C\nG | c2 B2 |",
+    default_velocity=80,
+  )
+  assert_eq(velocities_of_voice(pickup, 1), [77, 92, 86])
+}
+
+///|
+test "guitar chord parser, smooth voice leading, GChord accompaniment, N.C., and transposition" {
+  // Chord symbol parser & non-chord annotation rejection
+  let dm7 = @abc2midi.parse_guitar_chord("Dm7").unwrap()
+  assert_eq((dm7.root_pc, dm7.bass_pc, dm7.intervals), (2, 2, [0, 3, 7, 10]))
+  let slash = @abc2midi.parse_guitar_chord("D/F#").unwrap()
+  assert_eq((slash.root_pc, slash.bass_pc), (2, 6))
+  assert_true(@abc2midi.parse_guitar_chord("N.C.").unwrap().is_silent)
+  assert_true(@abc2midi.parse_guitar_chord("^arco") is None)
+  assert_true(@abc2midi.parse_guitar_chord("D.C.") is None)
+  assert_true(@abc2midi.parse_guitar_chord("Fine") is None)
+
+  // Smooth voice-led upper voicings in `[55..66]`
+  assert_eq(@abc2midi.parse_guitar_chord("C").unwrap().upper_voicing(), [
+    55, 60, 64,
+  ])
+  assert_eq(@abc2midi.parse_guitar_chord("Am").unwrap().upper_voicing(), [
+    57, 60, 64,
+  ])
+  assert_eq(@abc2midi.parse_guitar_chord("F").unwrap().upper_voicing(), [
+    57, 60, 65,
+  ])
+  assert_eq(@abc2midi.parse_guitar_chord("G7").unwrap().upper_voicing(), [
+    55, 59, 62, 65,
+  ])
+
+  // Full GChord track synthesis with alternating fifth bass, N.C. silence, and transposition
+  let lead_sheet =
+    #|X:1
+    #|T:Lead Sheet
+    #|M:4/4
+    #|L:1/4
+    #|%%MIDI chordprog 24
+    #|K:C
+    #|"C" E F G A | "G7/B" B c "N.C." d2 |
+  let midi = @abc2midi.compile_abc_to_midi(lead_sheet)
+  assert_eq(midi.tracks.length(), 3)
+  let acc_trk = midi.tracks[2]
+  assert_eq(acc_trk.name, "GChord Accompaniment")
+  assert_eq(acc_trk.program, Some(24))
+  // Bar 1 ("C" fcAc): Beat 1 bass C2 (36), Beat 2 chord [55,60,64], Beat 3 alternating 5th G2 (43), Beat 4 chord [55,60,64]
+  // Bar 2 ("G7/B" on beats 1-2, "N.C." on beats 3-4): Beat 1 slash bass B2 (47), Beat 2 G7 chord [55,59,62,65], Beats 3-4 silent!
+  assert_eq(acc_trk.notes[0].pitch, 36)
+  assert_eq(acc_trk.notes[4].pitch, 43)
+  assert_eq(acc_trk.notes[8].pitch, 47)
+  // Verify N.C. silenced beats 3-4 of bar 2 (no GChord note starts at or after tick 2880)
+  for n in acc_trk.notes {
+    assert_true(n.start_tick < 2880)
+  }
+
+  // Global transposition shifts BOTH melody and GChord harmony together (+2 semitones: C2 36 -> D2 38)
+  let transposed = @abc2midi.compile_abc_to_midi(lead_sheet, global_transpose=2)
+  assert_eq(transposed.tracks[2].notes[0].pitch, 38)
+
+  // Disabling gchord omits the accompaniment track
+  let no_gc = @abc2midi.compile_abc_to_midi(lead_sheet, gchord=false)
+  assert_eq(no_gc.tracks.length(), 2)
+}
+
+///|
 test "multi-voice synchronization, GM channels skipping channel 9, and SMF binary round-trip" {
-  // Create 11 voices without explicit channels and verify none is assigned GM drum channel 9
   let sb = StringBuilder()
   sb.write_string("X:1\nT:Eleven Voices\nM:4/4\nL:1/4\n")
   for i in 1..<=11 {
@@ -172,7 +340,10 @@ test "multi-voice synchronization, GM channels skipping channel 9, and SMF binar
   for i in 1..<=11 {
     sb.write_string("[V:\{i}] C D E F |\n")
   }
-  let multi = @abc2midi.compile_abc_to_midi(sb.to_string())
+  let multi = @abc2midi.compile_abc_to_midi(
+    sb.to_string(),
+    normal_gate_percent=100,
+  )
   assert_eq(multi.tracks.length(), 12)
   for t_idx in 1..<=11 {
     let ch = multi.tracks[t_idx].channel.unwrap()

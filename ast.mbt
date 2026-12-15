@@ -89,6 +89,29 @@ pub fn VoiceDef::new(id : String) -> VoiceDef {
 }
 
 ///|
+/// Articulation marks modifying a note or chord's gate (sounding duration) or accent.
+#derive(Debug, Eq, ToJson)
+pub(all) enum Articulation {
+  Staccato
+  Staccatissimo
+  Tenuto
+  Accent
+  Fermata
+}
+
+///|
+/// Melodic or harmonic ornaments expanded into expressive note sequences.
+#derive(Debug, Eq, ToJson)
+pub(all) enum Ornament {
+  Trill
+  UpperMordent
+  LowerMordent
+  Turn
+  Roll
+  Arpeggio
+}
+
+///|
 /// Mid-tune context changes inside a voice stream.
 #derive(Debug, Eq, ToJson)
 pub(all) enum InlineField {
@@ -100,6 +123,10 @@ pub(all) enum InlineField {
   MidiChannel(Int32)
   MidiTranspose(Int32)
   MidiVelocity(Int32)
+  GChordEnable(Bool)
+  GChordPattern(String)
+  GChordProgram(Int32)
+  NormalGate(Int32)
 }
 
 ///|
@@ -112,6 +139,10 @@ pub(all) enum VoiceElement {
   GraceNotes(Array[PitchSpec])
   Tuplet(TupletSpec)
   BrokenRhythm(dir~ : BrokenDir, dots~ : Int32)
+  SlurStart
+  SlurEnd
+  ArticulationMark(Articulation)
+  OrnamentMark(Ornament)
   BarLine
   RepeatStart
   RepeatEnd

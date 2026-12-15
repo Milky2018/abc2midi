@@ -1,0 +1,366 @@
+///|
+fn diatonic_neighbor_pitch(
+  pitch : PitchSpec,
+  delta_steps : Int32,
+  key : KeySignature,
+  bar_accidentals : Map[(DiatonicStep, Int32), Int32],
+  transpose : Int32,
+) -> Int32 {
+  let steps : Array[DiatonicStep] = [C, D, E, F, G, A, B]
+  let raw = pitch.step.index() + delta_steps
+  let mut oct = pitch.octave
+  let mut idx = raw
+  while idx >= 7 {
+    idx -= 7
+    oct += 1
+  }
+  while idx < 0 {
+    idx += 7
+    oct -= 1
+  }
+  let neighbor_step = steps[idx]
+  let alteration = match bar_accidentals.get((neighbor_step, oct)) {
+    Some(mem) => mem
+    None => key.alteration_for(neighbor_step)
+  }
+  compute_midi_pitch(neighbor_step, oct, alteration, transpose~)
+}
+
+///|
+/// Compute the sounding duration ratio (`0 < gate <= 1`) for a note or chord
+/// from active articulations, slur state, and `normal_gate_percent`.
+pub fn compute_articulation_gate(
+  articulations : ArrayView[Articulation],
+  in_legato_slur~ : Bool,
+  normal_gate_percent~ : Int32,
+) -> Rat {
+  let mut has_tenuto_or_fermata = false
+  let mut has_staccatissimo = false
+  let mut has_staccato = false
+  for a in articulations {
+    match a {
+      Tenuto | Fermata => has_tenuto_or_fermata = true
+      Staccatissimo => has_staccatissimo = true
+      Staccato => has_staccato = true
+      Accent => ()
+    }
+  }
+  if has_tenuto_or_fermata {
+    Rat::one()
+  } else if has_staccatissimo {
+    Rat::from_ints(1, 4)
+  } else if has_staccato {
+    if in_legato_slur {
+      // Portato (mezzo-staccato) when staccato dots sit under a slur
+      Rat::from_ints(18, 25)
+    } else {
+      Rat::from_ints(1, 2)
+    }
+  } else if in_legato_slur {
+    Rat::one()
+  } else {
+    Rat::from_ints(normal_gate_percent.clamp(min=10, max=100), 100)
+  }
+}
+
+///|
+fn articulation_velocity_delta(
+  articulations : ArrayView[Articulation],
+) -> Int32 {
+  for a in articulations {
+    if a is Accent {
+      return 18
+    }
+  }
+  0
+}
+
+///|
+fn has_fermata_mark(articulations : ArrayView[Articulation]) -> Bool {
+  for a in articulations {
+    if a is Fermata {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn emit_ornamented_note(
+  ornament : Ornament,
+  main_pitch : Int32,
+  upper_pitch : Int32,
+  lower_pitch : Int32,
+  onset : Rat,
+  dur : Rat,
+  tail_gate : Rat,
+  channel : Int32,
+  velocity : Int32,
+  notes : Array[MidiNote],
+  events : Array[MidiEvent],
+  whole_ticks : Int32,
+) -> Unit {
+  let aux_vel = (velocity - 5).clamp(min=1, max=127)
+  let seq : Array[(Int32, Rat, Int32)] = []
+
+  match ornament {
+    Trill | Arpeggio => {
+      let step_dur = Rat::from_ints(1, 32)
+      if dur >= step_dur * Rat::from_int(4) {
+        let q = dur / step_dur
+        let total_steps = (q.num / q.den).to_int().clamp(min=4, max=64)
+        let raw_osc = total_steps - 1
+        let osc = if raw_osc % 2 == 0 { raw_osc } else { raw_osc - 1 }
+        let safe_osc = if osc < 2 { 2 } else { osc }
+        for i in 0..<safe_osc {
+          if i % 2 == 0 {
+            seq.push((main_pitch, step_dur, velocity))
+          } else {
+            seq.push((upper_pitch, step_dur, aux_vel))
+          }
+        }
+        let rem = dur - step_dur * Rat::from_int(safe_osc)
+        seq.push((main_pitch, rem, velocity))
+      } else {
+        let sub = dur / Rat::from_int(3)
+        let rem = dur - sub - sub
+        seq.push((main_pitch, sub, velocity))
+        seq.push((upper_pitch, sub, aux_vel))
+        seq.push((main_pitch, rem, velocity))
+      }
+    }
+    UpperMordent => {
+      let d32 = Rat::from_ints(1, 32)
+      let q4 = dur / Rat::from_int(4)
+      let orn = if d32 < q4 { d32 } else { q4 }
+      let rem = dur - orn - orn
+      seq.push((main_pitch, orn, velocity))
+      seq.push((upper_pitch, orn, aux_vel))
+      seq.push((main_pitch, rem, velocity))
+    }
+    LowerMordent => {
+      let d32 = Rat::from_ints(1, 32)
+      let q4 = dur / Rat::from_int(4)
+      let orn = if d32 < q4 { d32 } else { q4 }
+      let rem = dur - orn - orn
+      seq.push((main_pitch, orn, velocity))
+      seq.push((lower_pitch, orn, aux_vel))
+      seq.push((main_pitch, rem, velocity))
+    }
+    Turn => {
+      let d24 = Rat::from_ints(1, 24)
+      let q4 = dur / Rat::from_int(4)
+      let orn = if d24 < q4 { d24 } else { q4 }
+      let rem = dur - orn * Rat::from_int(3)
+      seq.push((upper_pitch, orn, aux_vel))
+      seq.push((main_pitch, orn, velocity))
+      seq.push((lower_pitch, orn, aux_vel))
+      seq.push((main_pitch, rem, velocity))
+    }
+    Roll =>
+      if dur >= Rat::from_ints(3, 16) {
+        // Authentic 5-note Celtic roll: main -> upper cut -> main -> lower tap -> main
+        let p1 = dur / Rat::from_int(3)
+        let p2 = dur / Rat::from_int(3)
+        let p3 = dur - p1 - p2
+        let d32 = Rat::from_ints(1, 32)
+        let p2_third = p2 / Rat::from_int(3)
+        let cut = if d32 < p2_third { d32 } else { p2_third }
+        seq.push((main_pitch, p1, velocity))
+        seq.push((upper_pitch, cut, aux_vel))
+        seq.push((main_pitch, p2 - cut, velocity))
+        seq.push((lower_pitch, cut, aux_vel))
+        seq.push((main_pitch, p3 - cut, velocity))
+      } else {
+        let d32 = Rat::from_ints(1, 32)
+        let q4 = dur / Rat::from_int(4)
+        let orn = if d32 < q4 { d32 } else { q4 }
+        let rem = dur - orn - orn
+        seq.push((main_pitch, orn, velocity))
+        seq.push((upper_pitch, orn, aux_vel))
+        seq.push((main_pitch, rem, velocity))
+      }
+  }
+
+  let mut cur = onset
+  let last_idx = seq.length() - 1
+  for idx, item in seq {
+    let (p, sub_dur, vel) = item
+    if !sub_dur.is_positive() {
+      continue
+    }
+    let sound_dur = if idx == last_idx { sub_dur * tail_gate } else { sub_dur }
+    emit_note_from_rat(
+      notes,
+      events,
+      cur,
+      cur + sound_dur,
+      whole_ticks,
+      channel,
+      p,
+      vel,
+    )
+    cur = cur + sub_dur
+  }
+}
+
+///|
+/// Compute the expressive MIDI velocity delta (`-8..+12`) for a note starting at
+/// whole-note offset `bar_pos` inside a measure of `meter`.
+pub fn compute_beat_stress_delta(bar_pos : Rat, meter : Meter) -> Int32 {
+  if meter.is_free || meter.num <= 0 || meter.den <= 0 {
+    return 0
+  }
+  let meas_len = meter.measure_length()
+  if !meas_len.is_positive() {
+    return 0
+  }
+  // Wrap `bar_pos` modulo `meas_len` in case a tune omits barlines
+  let mut pos = bar_pos
+  if pos >= meas_len {
+    let q = pos / meas_len
+    let bars = q.num / q.den
+    pos = pos - Rat::new(bars * meas_len.num, meas_len.den)
+  }
+  if pos.is_zero() {
+    return 12
+  }
+  // Convert `pos` into `meter.den` beat units
+  let beats = pos * Rat::from_int(meter.den)
+  let on_grid = beats.den == 1L
+  if !on_grid {
+    return -7
+  }
+  let pulse = beats.num.to_int()
+  if meter.is_compound() {
+    // Compound meters: 6/8, 9/8, 12/8
+    if meter.num == 12 && pulse == 6 {
+      7
+    } else if pulse % 3 == 0 {
+      5
+    } else {
+      -4
+    }
+  } else if meter.num == 4 {
+    match pulse {
+      2 => 6
+      _ => -3
+    }
+  } else if meter.num == 3 {
+    match pulse {
+      1 => -4
+      _ => -6
+    }
+  } else if meter.num == 2 {
+    -4
+  } else if (meter.num == 5 || meter.num == 7) && pulse == 3 {
+    5
+  } else {
+    -3
+  }
+}
+
+///|
+/// Detect an opening pickup / anacrusis bar (where the music before the first `BarLine`
+/// is shorter than one full measure) and return the initial measure offset so the pickup
+/// lands on the upbeat and the first barline lands cleanly on Beat 1.
+fn initial_anacrusis_bar_pos(
+  elements : ArrayView[VoiceElement],
+  init_meter : Meter,
+  init_unit : Rat,
+) -> Rat {
+  if init_meter.is_free {
+    return Rat::zero()
+  }
+  let meas_len = init_meter.measure_length()
+  let mut sum = Rat::zero()
+  let mut saw_bar = false
+  let mut tuplet_rem = 0
+  let mut tuplet_fac = Rat::one()
+  let mut next_broken : Rat? = None
+  let mut consumed_idx = -1
+
+  for idx, elem in elements {
+    if idx == consumed_idx {
+      continue
+    }
+    match elem {
+      BarLine => {
+        saw_bar = true
+        break
+      }
+      Field(Meter(_)) | Field(UnitLength(_)) => return Rat::zero()
+      Tuplet(spec) => {
+        let p = if spec.p <= 0 { 3 } else { spec.p }
+        let q = spec.q.unwrap_or(default_tuplet_q(p, init_meter))
+        let r = spec.r.unwrap_or(p)
+        tuplet_rem = if r <= 0 { p } else { r }
+        tuplet_fac = Rat::from_ints(q, p)
+      }
+      Rest(duration~, multi_measure~) =>
+        if multi_measure {
+          sum = sum + duration * meas_len
+        } else {
+          let mut scale = init_unit
+          if tuplet_rem > 0 {
+            scale = scale * tuplet_fac
+            tuplet_rem -= 1
+          }
+          if next_broken is Some(bf) {
+            scale = scale * bf
+            next_broken = None
+          } else if peek_following_broken_rhythm(elements, idx + 1)
+            is Some((b_idx, dir, dots)) {
+            let (lf, rf) = broken_rhythm_factors(dir, dots)
+            scale = scale * lf
+            next_broken = Some(rf)
+            consumed_idx = b_idx
+          }
+          sum = sum + duration * scale
+        }
+      Note(n) => {
+        let mut scale = init_unit
+        if tuplet_rem > 0 {
+          scale = scale * tuplet_fac
+          tuplet_rem -= 1
+        }
+        if next_broken is Some(bf) {
+          scale = scale * bf
+          next_broken = None
+        } else if peek_following_broken_rhythm(elements, idx + 1)
+          is Some((b_idx, dir, dots)) {
+          let (lf, rf) = broken_rhythm_factors(dir, dots)
+          scale = scale * lf
+          next_broken = Some(rf)
+          consumed_idx = b_idx
+        }
+        sum = sum + n.duration * scale
+      }
+      Chord(c) => {
+        let mut scale = init_unit * c.duration
+        if tuplet_rem > 0 {
+          scale = scale * tuplet_fac
+          tuplet_rem -= 1
+        }
+        if next_broken is Some(bf) {
+          scale = scale * bf
+          next_broken = None
+        } else if peek_following_broken_rhythm(elements, idx + 1)
+          is Some((b_idx, dir, dots)) {
+          let (lf, rf) = broken_rhythm_factors(dir, dots)
+          scale = scale * lf
+          next_broken = Some(rf)
+          consumed_idx = b_idx
+        }
+        sum = sum + c.notes[0].duration * scale
+      }
+      _ => ()
+    }
+  }
+
+  if saw_bar && sum.is_positive() && sum < meas_len {
+    meas_len - sum
+  } else {
+    Rat::zero()
+  }
+}

@@ -751,6 +751,27 @@ fn dynamic_velocity(symbol : StringView) -> Int32? {
 }
 
 ///|
+fn parse_decoration_symbol(symbol : StringView) -> VoiceElement? {
+  if dynamic_velocity(symbol) is Some(vel) {
+    return Some(Dynamic(vel))
+  }
+  match ascii_lower(symbol.trim()) {
+    "." | "staccato" => Some(ArticulationMark(Staccato))
+    "wedge" | "staccatissimo" => Some(ArticulationMark(Staccatissimo))
+    "tenuto" => Some(ArticulationMark(Tenuto))
+    "accent" | ">" | "emphasis" | "marcato" => Some(ArticulationMark(Accent))
+    "fermata" | "invertedfermata" => Some(ArticulationMark(Fermata))
+    "trill" | "tr" => Some(OrnamentMark(Trill))
+    "mordent" | "lowermordent" => Some(OrnamentMark(LowerMordent))
+    "uppermordent" | "pralltriller" => Some(OrnamentMark(UpperMordent))
+    "turn" | "invertedturn" => Some(OrnamentMark(Turn))
+    "roll" | "irishroll" => Some(OrnamentMark(Roll))
+    "arpeggio" => Some(OrnamentMark(Arpeggio))
+    _ => None
+  }
+}
+
+///|
 fn mark_last_element_tied(elements : Array[VoiceElement]) -> Unit {
   for idx = elements.length() - 1; idx >= 0; idx = idx - 1 {
     match elements[idx] {
@@ -762,7 +783,12 @@ fn mark_last_element_tied(elements : Array[VoiceElement]) -> Unit {
         elements[idx] = Chord({ ..c, tied: true, })
         break
       }
-      Annotation(_) | Dynamic(_) => continue
+      Annotation(_)
+      | Dynamic(_)
+      | SlurStart
+      | SlurEnd
+      | ArticulationMark(_)
+      | OrnamentMark(_) => continue
       _ => break
     }
   }
@@ -783,6 +809,7 @@ priv struct TuneBuilder {
   voice_order : Array[String]
   voice_defs : Map[String, VoiceDef]
   voice_elements : Map[String, Array[VoiceElement]]
+  header_fields : Array[InlineField]
   mut pending_global_program : Int32?
   mut pending_global_channel : Int32?
   mut pending_global_transpose : Int32
@@ -805,6 +832,7 @@ fn TuneBuilder::new() -> TuneBuilder {
     voice_order: [],
     voice_defs: Map([]),
     voice_elements: Map([]),
+    header_fields: [],
     pending_global_program: None,
     pending_global_channel: None,
     pending_global_transpose: 0,
@@ -915,6 +943,59 @@ fn TuneBuilder::apply_midi_directive(
     } else {
       self.pending_global_velocity = Some(vel)
     }
+  } else if cmd == "gchordon" {
+    let f = GChordEnable(true)
+    if self.in_body {
+      self.ensure_voice(self.active_voice_id).push(Field(f))
+    } else {
+      self.header_fields.push(f)
+    }
+  } else if cmd == "gchordoff" {
+    let f = GChordEnable(false)
+    if self.in_body {
+      self.ensure_voice(self.active_voice_id).push(Field(f))
+    } else {
+      self.header_fields.push(f)
+    }
+  } else if cmd == "gchord" && parts.length() >= 2 {
+    let f = GChordPattern(parts[1])
+    if self.in_body {
+      self.ensure_voice(self.active_voice_id).push(Field(f))
+    } else {
+      self.header_fields.push(f)
+    }
+  } else if cmd == "chordprog" && parts.length() >= 2 {
+    let prog = parse_int_strict(parts[1], line, "MIDI chordprog").clamp(
+      min=0,
+      max=127,
+    )
+    let f = GChordProgram(prog)
+    if self.in_body {
+      self.ensure_voice(self.active_voice_id).push(Field(f))
+    } else {
+      self.header_fields.push(f)
+    }
+  } else if cmd == "gate" && parts.length() >= 2 {
+    let gate = parse_int_strict(parts[1], line, "MIDI gate").clamp(
+      min=1,
+      max=100,
+    )
+    let f = NormalGate(gate)
+    if self.in_body {
+      self.ensure_voice(self.active_voice_id).push(Field(f))
+    } else {
+      self.header_fields.push(f)
+    }
+  } else if cmd == "trim" && parts.length() >= 2 {
+    let frac = parse_unit_length(parts[1], line~)
+    let trimmed_pct = ((frac.num * 100L + frac.den / 2L) / frac.den).to_int()
+    let gate = (100 - trimmed_pct).clamp(min=10, max=100)
+    let f = NormalGate(gate)
+    if self.in_body {
+      self.ensure_voice(self.active_voice_id).push(Field(f))
+    } else {
+      self.header_fields.push(f)
+    }
   }
 }
 
@@ -992,9 +1073,14 @@ fn TuneBuilder::parse_body_chunk(
             }
           }
           self.ensure_voice(self.active_voice_id).push(Tuplet({ p, q, r, }))
+        } else {
+          self.ensure_voice(self.active_voice_id).push(SlurStart)
         }
       }
-      ')' => cur.pos += 1
+      ')' => {
+        cur.pos += 1
+        self.ensure_voice(self.active_voice_id).push(SlurEnd)
+      }
       // Standalone tie `-`
       '-' => {
         cur.pos += 1
@@ -1084,6 +1170,7 @@ fn TuneBuilder::parse_body_chunk(
           // Chord `[CEG]2-`
           cur.pos += 1
           let notes : Array[NoteSpec] = []
+          let chord_decs : Array[VoiceElement] = []
           let mut closed = false
           while !cur.eof() {
             cur.skip_spaces()
@@ -1095,14 +1182,23 @@ fn TuneBuilder::parse_body_chunk(
             } else if cc == '!' || cc == '+' {
               let delim = cc
               cur.pos += 1
+              let dec_sb = StringBuilder()
               while cur.peek() is Some(dc) && dc != delim {
+                dec_sb.write_char(dc)
                 cur.pos += 1
               }
               if cur.peek() is Some(_) {
                 cur.pos += 1
               }
-            } else if cc == '.' || cc == '~' {
+              if parse_decoration_symbol(dec_sb.to_string()) is Some(de) {
+                chord_decs.push(de)
+              }
+            } else if cc == '.' {
               cur.pos += 1
+              chord_decs.push(ArticulationMark(Staccato))
+            } else if cc == '~' {
+              cur.pos += 1
+              chord_decs.push(OrnamentMark(Roll))
             } else {
               notes.push(cur.parse_note())
             }
@@ -1120,9 +1216,11 @@ fn TuneBuilder::parse_body_chunk(
           } else {
             false
           }
-          self
-          .ensure_voice(self.active_voice_id)
-          .push(Chord({ notes, duration, tied, }))
+          let elems = self.ensure_voice(self.active_voice_id)
+          for de in chord_decs {
+            elems.push(de)
+          }
+          elems.push(Chord({ notes, duration, tied, }))
         }
       // Grace notes `{g}`, `{/ag}`
       '{' => {
@@ -1185,8 +1283,8 @@ fn TuneBuilder::parse_body_chunk(
           raise ParseError(line~, message="Unclosed decoration '\{delim}'")
         }
         cur.pos += 1
-        if dynamic_velocity(dec_sb.to_string()) is Some(vel) {
-          self.ensure_voice(self.active_voice_id).push(Dynamic(vel))
+        if parse_decoration_symbol(dec_sb.to_string()) is Some(de) {
+          self.ensure_voice(self.active_voice_id).push(de)
         }
       }
       // Rests `z`, `x` (single-note rests) and `Z`, `X` (multi-measure rests)
@@ -1211,8 +1309,35 @@ fn TuneBuilder::parse_body_chunk(
         ignore(cur.parse_duration_multiplier())
       }
       // Single-char ABC decorations (`~`, `.`, `H`, `L`, `M`, `O`, `P`, `S`, `T`, `u`, `v`)
-      '~' | '.' | 'H' | 'L' | 'M' | 'O' | 'P' | 'S' | 'T' | 'u' | 'v' =>
+      '.' => {
         cur.pos += 1
+        self.ensure_voice(self.active_voice_id).push(ArticulationMark(Staccato))
+      }
+      '~' => {
+        cur.pos += 1
+        self.ensure_voice(self.active_voice_id).push(OrnamentMark(Roll))
+      }
+      'T' => {
+        cur.pos += 1
+        self.ensure_voice(self.active_voice_id).push(OrnamentMark(Trill))
+      }
+      'M' => {
+        cur.pos += 1
+        self.ensure_voice(self.active_voice_id).push(OrnamentMark(LowerMordent))
+      }
+      'P' => {
+        cur.pos += 1
+        self.ensure_voice(self.active_voice_id).push(OrnamentMark(UpperMordent))
+      }
+      'L' => {
+        cur.pos += 1
+        self.ensure_voice(self.active_voice_id).push(ArticulationMark(Accent))
+      }
+      'H' => {
+        cur.pos += 1
+        self.ensure_voice(self.active_voice_id).push(ArticulationMark(Fermata))
+      }
+      'O' | 'S' | 'u' | 'v' => cur.pos += 1
       // Slashes or stray `&` overlay ignored or error? Raise clear error on unknown chars
       _ =>
         if ch == '^' ||
@@ -1245,6 +1370,16 @@ fn TuneBuilder::build(self : TuneBuilder) -> AbcTune {
   }
   if voices.length() == 0 {
     voices.push({ def: VoiceDef::new("1"), elements: [], })
+  }
+  if self.header_fields.length() > 0 {
+    let prefixed : Array[VoiceElement] = []
+    for f in self.header_fields {
+      prefixed.push(Field(f))
+    }
+    for e in voices[0].elements {
+      prefixed.push(e)
+    }
+    voices[0] = { ..voices[0], elements: prefixed, }
   }
   {
     reference: self.reference,
@@ -1289,6 +1424,7 @@ pub fn parse_abc_all(source : String) -> Array[AbcTune] raise AbcError {
   let mut file_channel : Int32? = None
   let mut file_transpose = 0
   let mut file_velocity : Int32? = None
+  let file_fields : Array[InlineField] = []
   let mut continued_body = StringBuilder()
   let mut continued_line = 1
   let mut has_continuation = false
@@ -1314,6 +1450,9 @@ pub fn parse_abc_all(source : String) -> Array[AbcTune] raise AbcError {
           file_channel = tmp.pending_global_channel
           file_transpose = tmp.pending_global_transpose
           file_velocity = tmp.pending_global_velocity
+          for f in tmp.header_fields {
+            file_fields.push(f)
+          }
         }
       }
       continue
@@ -1363,6 +1502,9 @@ pub fn parse_abc_all(source : String) -> Array[AbcTune] raise AbcError {
         tb.pending_global_channel = file_channel
         tb.pending_global_transpose = file_transpose
         tb.pending_global_velocity = file_velocity
+        for f in file_fields {
+          tb.header_fields.push(f)
+        }
         let cur = CharCursor::new(val.trim(), line_no)
         tb.reference = cur.parse_uint_opt().unwrap_or(1)
         current = Some(tb)
@@ -1377,6 +1519,9 @@ pub fn parse_abc_all(source : String) -> Array[AbcTune] raise AbcError {
           fresh.pending_global_channel = file_channel
           fresh.pending_global_transpose = file_transpose
           fresh.pending_global_velocity = file_velocity
+          for f in file_fields {
+            fresh.header_fields.push(f)
+          }
           current = Some(fresh)
           fresh
         }
@@ -1421,6 +1566,9 @@ pub fn parse_abc_all(source : String) -> Array[AbcTune] raise AbcError {
           fresh.pending_global_channel = file_channel
           fresh.pending_global_transpose = file_transpose
           fresh.pending_global_velocity = file_velocity
+          for f in file_fields {
+            fresh.header_fields.push(f)
+          }
           current = Some(fresh)
           fresh
         }

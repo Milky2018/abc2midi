@@ -1,0 +1,13 @@
+X:1
+T:Greensleeves (Lead Sheet with GChord, Slurs & Ornaments)
+C:Traditional English (16th Century)
+M:6/8
+L:1/8
+Q:3/8=58
+%%MIDI program 73
+%%MIDI chordprog 24
+K:Am
+A | "Am" (c2 d) (e>f e) | "G" (d2 B) (G>A B) | "Am" (c2 A) (A>^G A) | "E7" .B2 ^G E2 A |
+"Am" (c2 d) (e>f e) | "G" (d2 B) (G>A B) | "Am" (c>B A) "E7" (!trill!^G>^F G) | "Am" A3 A3 ||
+"C" (g3 g>^f e) | "G" (d2 B) (G>A B) | "Am" (c2 A) (A>^G A) | "E7" .B2 ^G E3 |
+"C" (g3 g>^f e) | "G" (d2 B) (G>A B) | "Am" (c>B A) "E7" (!trill!^G>^F G) | "Am" !fermata!A6 |]

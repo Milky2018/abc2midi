@@ -1,23 +1,24 @@
 # abc2midi
 
-A zero-dependency [MoonBit](https://www.moonbitlang.com) library and CLI compiler that translates **ABC music notation** (`.abc`) into playable **Standard MIDI Files** (`.mid`, SMF Format 1).
+A zero-dependency [MoonBit](https://www.moonbitlang.com) library and CLI compiler that translates **ABC music notation** (`.abc`) into expressive, playable **Standard MIDI Files** (`.mid`, SMF Format 1).
 
-## Supported ABC Features
+## Supported ABC & Expressive Performance Features
 
-- **Headers & Inline Fields**: `X:`, `T:`, `C:`, `M:`, `L:`, `Q:`, `K:`, `V:`, `%%MIDI program/channel/transpose/velocity`, plus mid-tune `[K:...]`, `[M:...]`, `[L:...]`, `[Q:...]`, `[V:...]`, and multi-tune `.abc` tune books.
-- **Keys & Modes**: Full circle-of-fifths key signatures across all 7 diatonic modes (`Major`, `Minor`, `Dorian`, `Phrygian`, `Lydian`, `Mixolydian`, `Locrian`), `K:none`, explicit harmonic accidentals (`K:Dm ^c`), and clef/octave transposition.
-- **Accidentals**: `^`, `^^`, `_`, `__`, `=` with octave-scoped bar-local accidental memory automatically reset at bar lines.
-- **Rhythm & Ornaments**: Exact 64-bit rational timing (zero cumulative tick drift), ABC 2.1 meter-dependent default `L:`, multipliers (`C2`, `C/`, `C3/2`), rests (`z`, `x`, multi-measure `Z`), broken rhythms (`>`, `>>`, `<`, `<<`), tuplets (`(3`, `(p:q:r`), grace notes (`{g}A`), and dynamics (`!pp!`..`!fff!`).
-- **Ties, Chords & Polyphony**: Cross-bar and multi-note ties (`C2-C2`, `^F2-|F2`), simultaneous chords (`[CEG]2`), partial chord ties (`[CE-G][B,EG]`), repeats (`|:`, `:|`, `::`), numbered voltas (`|1`, `:|2`, `[1,3`), and multi-voice (`V:1`, `V:2`) tracks with automatic General MIDI channel allocation (skipping percussion channel 10 unless requested).
+- **Automatic Guitar Chord Accompaniment (`GChord`)**: Parses lead-sheet chord symbols (`"C"`, `"Am7"`, `"Fmaj7"`, `"Bm7b5"`, `"D/F#"`, `"G7/B"`, `"N.C."`) while ignoring text annotations (`"^arco"`, `"D.C."`, `"Fine"`), synthesizing a dedicated accompaniment track with meter-aware patterns (`4/4` alternating root/fifth boom-chick, `3/4` waltz, `6/8` jig, `9/8`, `12/8`, or custom `%%MIDI gchord` / `%%MIDI chordprog`) and smooth voice leading.
+- **Articulations & Slur Phrasing**: Distinguishes legato slurs `(C D E)` (`100%` connected sustain), normal detached breathing gate (`92%` default, configurable via `--gate` or `%%MIDI trim`/`%%MIDI gate`), portato `(.C .D)` (`72%`), staccato `.C` / `!staccato!` (`50%`), staccatissimo `!wedge!` (`25%`), tenuto `!tenuto!` (`100%`), accents `L` / `!accent!` (`+18` velocity), and synchronized conductor-tempo holds on `!fermata!` / `H`.
+- **Diatonic Ornament Expansion**: Key- and bar-accidental-aware expansion for trills (`T`, `!trill!`), upper/lower mordents (`P`, `M`, `!uppermordent!`, `!mordent!`), classical turns (`!turn!`), 5-note Celtic rolls (`~`, `!roll!`), grace notes (`{g}A`), and upward-rolled arpeggio chords (`!arpeggio![CEGc]`).
+- **Metrical Beat Stress & Anacrusis Detection**: Shapes note velocities according to time-signature pulse hierarchy (`4/4`, `3/4`, `6/8`, `12/8`, `5/4`, `7/8`) and automatically detects opening pickup (anacrusis) bars so upbeats are not falsely accented as downbeats.
+- **Full Core ABC 2.1 Foundation**: Circle-of-fifths keys across all 7 diatonic modes, octave-scoped bar-local accidental memory, exact 64-bit rational timing (zero cumulative tick drift), broken rhythms (`>`, `>>`, `<`), tuplets `(p:q:r`, cross-bar and partial-chord ties, repeats & numbered voltas (`|:`, `:|`, `::`, `|1`, `:|2`, `[1,3`), and multi-voice (`V:1`, `V:2`) tracks skipping GM percussion channel 10.
 
 ## CLI Usage
 
 ```bash
-# Compile an ABC score to a playable .mid file (writes examples/ode_to_joy.mid)
-moon run cmd/main -- --info examples/ode_to_joy.abc
+# Compile a lead-sheet ABC score with automatic GChord accompaniment
+moon run cmd/main -- --info examples/greensleeves.abc
 
-# Specify output path, General MIDI instrument (e.g. 40 = Violin), or transposition
-moon run cmd/main -- examples/bach_minuet_g.abc -o minuet.mid --program 6 --transpose 0
+# Customize instrument, accompaniment instrument, gate percentage, or disable GChord / beat stress
+moon run cmd/main -- examples/greensleeves.abc -o out.mid --gchord-program 24 --gate 94
+moon run cmd/main -- examples/bach_minuet_g.abc --no-gchord --no-stress
 
 # List or batch-compile all tunes in a multi-tune .abc collection
 moon run cmd/main -- --list songbook.abc
@@ -28,25 +29,21 @@ moon run cmd/main -- --all songbook.abc
 
 ```mbt check
 ///|
-test "compile multi-voice ABC score to MIDI bytes" {
+test "compile lead sheet with GChord accompaniment, slurs, and trill" {
   let score =
     #|X:1
-    #|T:Mini Duet
+    #|T:Expressive Lead Sheet
     #|M:4/4
     #|L:1/4
-    #|Q:1/4=120
-    #|V:1 name="Flute" program=73
-    #|V:2 name="Cello" clef=bass program=42
-    #|K:G
-    #|V:1
-    #||: G A B c |1 d2 B2 :|2 d4 |]
-    #|V:2
-    #||: G,2 D,2 |1 G,2 G,,2 :|2 [G,,D,G,]4 |]
+    #|%%MIDI program 73
+    #|%%MIDI chordprog 24
+    #|K:C
+    #|"C" (C D E) .G | "G7" !trill!B2 "C" c2 |]
   let midi_bytes = @abc2midi.compile_abc_to_midi_bytes(score)
   let summary = @abc2midi.inspect_midi_bytes(midi_bytes)
   inspect(summary.format, content="1")
   inspect(summary.track_count, content="3")
-  inspect(summary.note_on_count, content="20")
-  debug_inspect(summary.programs, content="[73, 42]")
+  debug_inspect(summary.programs, content="[73, 24]")
+  assert_true(summary.note_on_count > 20)
 }
 ```

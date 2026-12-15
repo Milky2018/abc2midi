@@ -25,6 +25,10 @@ pub fn compile_abc_to_midi(
   default_program~ : Int32 = 0,
   default_velocity~ : Int32 = 80,
   global_transpose~ : Int32 = 0,
+  gchord~ : Bool = true,
+  gchord_program~ : Int32 = 0,
+  beat_stress~ : Bool = true,
+  normal_gate_percent~ : Int32 = 92,
 ) -> MidiFile raise AbcError {
   let tunes = parse_abc_all(source)
   if tunes.length() == 0 {
@@ -41,6 +45,10 @@ pub fn compile_abc_to_midi(
     default_program~,
     default_velocity~,
     global_transpose~,
+    gchord~,
+    gchord_program~,
+    beat_stress~,
+    normal_gate_percent~,
   )
 }
 
@@ -63,6 +71,10 @@ pub fn compile_abc_to_midi_bytes(
   default_program~ : Int32 = 0,
   default_velocity~ : Int32 = 80,
   global_transpose~ : Int32 = 0,
+  gchord~ : Bool = true,
+  gchord_program~ : Int32 = 0,
+  beat_stress~ : Bool = true,
+  normal_gate_percent~ : Int32 = 92,
 ) -> Bytes raise AbcError {
   let midi = compile_abc_to_midi(
     source,
@@ -71,6 +83,10 @@ pub fn compile_abc_to_midi_bytes(
     default_program~,
     default_velocity~,
     global_transpose~,
+    gchord~,
+    gchord_program~,
+    beat_stress~,
+    normal_gate_percent~,
   )
   midi.to_bytes()
 }

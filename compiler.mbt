@@ -155,12 +155,53 @@ fn peek_following_broken_rhythm(
   let mut j = after_idx
   while j < elements.length() {
     match elements[j] {
-      Annotation(_) | Dynamic(_) => j += 1
+      Annotation(_)
+      | Dynamic(_)
+      | SlurStart
+      | SlurEnd
+      | ArticulationMark(_)
+      | OrnamentMark(_) => j += 1
       BrokenRhythm(dir~, dots~) => return Some((j, dir, dots))
       _ => return None
     }
   }
   None
+}
+
+///|
+fn count_immediate_slur_ends(
+  elements : ArrayView[VoiceElement],
+  after_idx : Int32,
+) -> Int32 {
+  let mut count = 0
+  let mut j = after_idx
+  while j < elements.length() {
+    match elements[j] {
+      SlurEnd => {
+        count += 1
+        j += 1
+      }
+      _ => break
+    }
+  }
+  count
+}
+
+///|
+fn apply_gated_end(onset : Rat, dur : Rat, gate : Rat) -> Rat {
+  if !dur.is_positive() || gate >= Rat::one() {
+    return onset + dur
+  }
+  if gate <= Rat::from_ints(3, 4) {
+    // Explicit staccato, staccatissimo, or portato: honor exact proportion
+    onset + dur * gate
+  } else {
+    // Subtle detached breathing gap: cap gap at 1/32 whole note so long notes don't cut off early
+    let raw_gap = dur * (Rat::one() - gate)
+    let max_gap = Rat::from_ints(1, 32)
+    let gap = if raw_gap < max_gap { raw_gap } else { max_gap }
+    onset + (dur - gap)
+  }
 }
 
 ///|
@@ -186,6 +227,7 @@ priv struct PendingTie {
   midi_pitch : Int32
   start_time : Rat
   mut end_time : Rat
+  mut tail_gate : Rat
   channel : Int32
   velocity : Int32
   mut touched : Bool
@@ -227,11 +269,13 @@ fn flush_expired_ties(
   let kept : Array[PendingTie] = []
   for tie in ties {
     if flush_all || (!tie.touched && tie.end_time <= current_onset) {
+      let total_dur = tie.end_time - tie.start_time
+      let sound_end = apply_gated_end(tie.start_time, total_dur, tie.tail_gate)
       emit_note_from_rat(
         notes,
         events,
         tie.start_time,
-        tie.end_time,
+        sound_end,
         whole_ticks,
         tie.channel,
         tie.midi_pitch,
@@ -275,6 +319,8 @@ fn schedule_or_tie_note(
   spec : NoteSpec,
   onset : Rat,
   dur : Rat,
+  tail_gate : Rat,
+  ornament : Ornament?,
   key : KeySignature,
   bar_accidentals : Map[(DiatonicStep, Int32), Int32],
   transpose : Int32,
@@ -315,14 +361,21 @@ fn schedule_or_tie_note(
     Some(idx) => {
       let tie = pending_ties[idx]
       tie.end_time = note_end
+      tie.tail_gate = tail_gate
       if is_tied_out {
         tie.touched = true
       } else {
+        let total_dur = tie.end_time - tie.start_time
+        let sound_end = apply_gated_end(
+          tie.start_time,
+          total_dur,
+          tie.tail_gate,
+        )
         emit_note_from_rat(
           notes,
           events,
           tie.start_time,
-          tie.end_time,
+          sound_end,
           whole_ticks,
           tie.channel,
           tie.midi_pitch,
@@ -337,20 +390,41 @@ fn schedule_or_tie_note(
         None =>
           resolve_pitch_in_bar(spec.pitch, key, bar_accidentals, transpose)
       }
-      if is_tied_out {
+      if ornament is Some(orn) && !(orn is Arpeggio) && !is_tied_out {
+        let upper_pitch = diatonic_neighbor_pitch(
+          spec.pitch,
+          1,
+          key,
+          bar_accidentals,
+          transpose,
+        )
+        let lower_pitch = diatonic_neighbor_pitch(
+          spec.pitch,
+          -1,
+          key,
+          bar_accidentals,
+          transpose,
+        )
+        emit_ornamented_note(
+          orn, midi_pitch, upper_pitch, lower_pitch, onset, dur, tail_gate, channel,
+          velocity, notes, events, whole_ticks,
+        )
+      } else if is_tied_out {
         pending_ties.push({
           step: spec.pitch.step,
           octave: spec.pitch.octave,
           midi_pitch,
           start_time: onset,
           end_time: note_end,
+          tail_gate,
           channel,
           velocity,
           touched: true,
         })
       } else {
+        let sound_end = apply_gated_end(onset, dur, tail_gate)
         emit_note_from_rat(
-          notes, events, onset, note_end, whole_ticks, channel, midi_pitch, velocity,
+          notes, events, onset, sound_end, whole_ticks, channel, midi_pitch, velocity,
         )
       }
     }
@@ -378,13 +452,18 @@ fn allocate_melodic_channel(
 
 ///|
 /// Compile a parsed `AbcTune` into an in-memory Standard MIDI File (`MidiFile`, Format 1)
-/// with Track 0 acting as the tempo/meter/key conductor track and one track per ABC voice.
+/// with Track 0 acting as the tempo/meter/key conductor track, one track per ABC voice,
+/// and an optional synthesized `GChord Accompaniment` track when chord symbols are present.
 pub fn compile_tune_to_midi(
   tune : AbcTune,
   ticks_per_quarter~ : Int32 = 480,
   default_program~ : Int32 = 0,
   default_velocity~ : Int32 = 80,
   global_transpose~ : Int32 = 0,
+  gchord~ : Bool = true,
+  gchord_program~ : Int32 = 0,
+  beat_stress~ : Bool = true,
+  normal_gate_percent~ : Int32 = 92,
 ) -> MidiFile raise AbcError {
   if ticks_per_quarter <= 0 || ticks_per_quarter > 32767 {
     raise CompileError(
@@ -433,6 +512,9 @@ pub fn compile_tune_to_midi(
   let voice_tracks : Array[MidiTrack] = []
   let clamped_default_prog = default_program.clamp(min=0, max=127)
   let clamped_default_vel = default_velocity.clamp(min=1, max=127)
+  let clamped_gchord_prog = gchord_program.clamp(min=0, max=127)
+
+  let mut pending_gchord_track : MidiTrack? = None
 
   for v_idx, voice in tune.voices {
     let is_primary_voice = v_idx == 0
@@ -450,8 +532,15 @@ pub fn compile_tune_to_midi(
     let mut key = tune.key
     let mut meter = tune.meter
     let mut unit_length = tune.unit_length
+    let mut active_tempo = tune.tempo
     let mut key_transpose = tune.key_transpose
     let mut voice_transpose = voice.def.transpose
+    let mut gate_percent = normal_gate_percent.clamp(min=10, max=100)
+
+    let mut gchord_enabled = gchord
+    let mut gchord_pattern_override : String? = None
+    let mut cur_gchord_prog = clamped_gchord_prog
+    let gchord_segments : Array[GChordSegment] = []
 
     let track_label = match voice.def.name {
       Some(nm) if nm != "" => nm
@@ -466,10 +555,16 @@ pub fn compile_tune_to_midi(
     })
 
     let expanded = expand_repeats(voice.elements)
+    let init_anacrusis = initial_anacrusis_bar_pos(expanded, meter, unit_length)
     let mut time_whole = Rat::zero()
+    let mut bar_pos = init_anacrusis
+    let mut current_bar_start = Rat::zero() - init_anacrusis
     let bar_accidentals : Map[(DiatonicStep, Int32), Int32] = Map([])
     let pending_ties : Array[PendingTie] = []
     let mut pending_grace : Array[PitchSpec] = []
+    let pending_articulations : Array[Articulation] = []
+    let mut pending_ornament : Ornament? = None
+    let mut slur_depth = 0
     let mut tuplet_remaining = 0
     let mut tuplet_factor = Rat::one()
     let mut next_broken_factor : Rat? = None
@@ -480,8 +575,29 @@ pub fn compile_tune_to_midi(
         continue
       }
       match elem {
-        BarLine => bar_accidentals.clear()
-        RepeatStart | RepeatEnd | Ending(_) | Annotation(_) => ()
+        BarLine => {
+          bar_accidentals.clear()
+          bar_pos = Rat::zero()
+          current_bar_start = time_whole
+        }
+        RepeatStart | RepeatEnd | Ending(_) => ()
+        SlurStart => slur_depth += 1
+        SlurEnd => if slur_depth > 0 { slur_depth -= 1 }
+        ArticulationMark(art) => pending_articulations.push(art)
+        OrnamentMark(orn) => pending_ornament = Some(orn)
+        Annotation(text) =>
+          if gchord_enabled && parse_guitar_chord(text) is Some(parsed_chord) {
+            let total_tr = key_transpose + global_transpose
+            gchord_segments.push({
+              start_time: time_whole,
+              bar_start: current_bar_start,
+              meter,
+              pattern_override: gchord_pattern_override,
+              program: cur_gchord_prog,
+              base_velocity: velocity,
+              chord: parsed_chord.transpose(total_tr),
+            })
+          }
         Dynamic(vel) => velocity = vel.clamp(min=1, max=127)
         GraceNotes(pitches) => pending_grace = pitches
         Tuplet(spec) => {
@@ -513,6 +629,8 @@ pub fn compile_tune_to_midi(
             }
             Meter(new_meter) => {
               meter = new_meter
+              bar_pos = Rat::zero()
+              current_bar_start = time_whole
               if is_primary_voice {
                 let (nn, dd, cc) = meter_to_midi_time_sig(new_meter)
                 conductor_events.push({
@@ -522,13 +640,15 @@ pub fn compile_tune_to_midi(
               }
             }
             UnitLength(new_unit) => unit_length = new_unit
-            Tempo(new_tempo) =>
+            Tempo(new_tempo) => {
+              active_tempo = new_tempo
               if is_primary_voice {
                 conductor_events.push({
                   tick,
                   kind: Tempo(new_tempo.microseconds_per_quarter()),
                 })
               }
+            }
             MidiProgram(prog) => {
               current_program = prog.clamp(min=0, max=127)
               events.push({
@@ -545,6 +665,31 @@ pub fn compile_tune_to_midi(
             }
             MidiTranspose(tr) => voice_transpose = tr
             MidiVelocity(vel) => velocity = vel.clamp(min=1, max=127)
+            GChordEnable(en) =>
+              if en {
+                gchord_enabled = gchord
+              } else {
+                gchord_enabled = false
+                gchord_segments.push({
+                  start_time: time_whole,
+                  bar_start: current_bar_start,
+                  meter,
+                  pattern_override: gchord_pattern_override,
+                  program: cur_gchord_prog,
+                  base_velocity: velocity,
+                  chord: {
+                    symbol: "N.C.",
+                    root_pc: 0,
+                    bass_pc: 0,
+                    fifth_pc: 0,
+                    intervals: [],
+                    is_silent: true,
+                  },
+                })
+              }
+            GChordPattern(pat) => gchord_pattern_override = Some(pat)
+            GChordProgram(prog) => cur_gchord_prog = prog.clamp(min=0, max=127)
+            NormalGate(gate) => gate_percent = gate.clamp(min=10, max=100)
           }
         }
         Rest(duration~, multi_measure~) => {
@@ -557,6 +702,8 @@ pub fn compile_tune_to_midi(
             flush_all=false,
           )
           pending_grace = []
+          pending_articulations.clear()
+          pending_ornament = None
           let mut dur = if multi_measure {
             duration * meter.measure_length()
           } else {
@@ -581,6 +728,7 @@ pub fn compile_tune_to_midi(
             dur = Rat::zero()
           }
           time_whole = time_whole + dur
+          bar_pos = bar_pos + dur
         }
         Note(note_spec) => {
           let mut scale = unit_length
@@ -605,11 +753,44 @@ pub fn compile_tune_to_midi(
           let mut main_onset = time_whole
           let mut main_dur = full_dur
 
+          let stress_delta = if beat_stress {
+            compute_beat_stress_delta(bar_pos, meter)
+          } else {
+            0
+          }
+          let accent_delta = articulation_velocity_delta(pending_articulations)
+          let note_vel = (velocity + stress_delta + accent_delta).clamp(
+            min=1,
+            max=127,
+          )
+
+          let closing_slurs = count_immediate_slur_ends(expanded, idx + 1)
+          let in_legato_slur = slur_depth - closing_slurs > 0
+          let tail_gate = compute_articulation_gate(
+            pending_articulations,
+            in_legato_slur~,
+            normal_gate_percent=gate_percent,
+          )
+
+          if is_primary_voice &&
+            has_fermata_mark(pending_articulations) &&
+            full_dur.is_positive() {
+            let base_us = active_tempo.microseconds_per_quarter()
+            let held_us = (base_us * 8 / 5).clamp(min=1, max=0xFF_FFFF)
+            let t0 = time_whole.to_ticks(whole_ticks)
+            let t1 = (time_whole + full_dur).to_ticks(whole_ticks)
+            if t1 > t0 {
+              conductor_events.push({ tick: t0, kind: Tempo(held_us), })
+              conductor_events.push({ tick: t1, kind: Tempo(base_us), })
+            }
+          }
+
           if pending_grace.length() > 0 {
             let k = pending_grace.length()
             let default_g = unit_length / Rat::from_int(4)
             let max_g = full_dur / Rat::from_int(2 * k)
             let g_dur = if default_g < max_g { default_g } else { max_g }
+            let g_vel = (note_vel - 6).clamp(min=1, max=127)
             for gp in pending_grace {
               let g_pitch = resolve_pitch_in_bar(
                 gp, key, bar_accidentals, total_transpose,
@@ -622,7 +803,7 @@ pub fn compile_tune_to_midi(
                 whole_ticks,
                 channel,
                 g_pitch,
-                velocity,
+                g_vel,
               )
               main_onset = main_onset + g_dur
             }
@@ -630,15 +811,21 @@ pub fn compile_tune_to_midi(
             pending_grace = []
           }
 
+          let orn = pending_ornament
+          pending_ornament = None
+          pending_articulations.clear()
+
           schedule_or_tie_note(
             note_spec,
             main_onset,
             main_dur,
+            tail_gate,
+            orn,
             key,
             bar_accidentals,
             total_transpose,
             channel,
-            velocity,
+            note_vel,
             note_spec.tied,
             pending_ties,
             notes,
@@ -654,6 +841,7 @@ pub fn compile_tune_to_midi(
             flush_all=false,
           )
           time_whole = time_whole + full_dur
+          bar_pos = bar_pos + full_dur
         }
         Chord(chord_spec) => {
           let mut scale = unit_length * chord_spec.duration
@@ -678,11 +866,44 @@ pub fn compile_tune_to_midi(
           let mut main_onset = time_whole
           let mut grace_stolen = Rat::zero()
 
+          let stress_delta = if beat_stress {
+            compute_beat_stress_delta(bar_pos, meter)
+          } else {
+            0
+          }
+          let accent_delta = articulation_velocity_delta(pending_articulations)
+          let chord_vel = (velocity + stress_delta + accent_delta).clamp(
+            min=1,
+            max=127,
+          )
+
+          let closing_slurs = count_immediate_slur_ends(expanded, idx + 1)
+          let in_legato_slur = slur_depth - closing_slurs > 0
+          let tail_gate = compute_articulation_gate(
+            pending_articulations,
+            in_legato_slur~,
+            normal_gate_percent=gate_percent,
+          )
+
+          if is_primary_voice &&
+            has_fermata_mark(pending_articulations) &&
+            advance_dur.is_positive() {
+            let base_us = active_tempo.microseconds_per_quarter()
+            let held_us = (base_us * 8 / 5).clamp(min=1, max=0xFF_FFFF)
+            let t0 = time_whole.to_ticks(whole_ticks)
+            let t1 = (time_whole + advance_dur).to_ticks(whole_ticks)
+            if t1 > t0 {
+              conductor_events.push({ tick: t0, kind: Tempo(held_us), })
+              conductor_events.push({ tick: t1, kind: Tempo(base_us), })
+            }
+          }
+
           if pending_grace.length() > 0 {
             let k = pending_grace.length()
             let default_g = unit_length / Rat::from_int(4)
             let max_g = advance_dur / Rat::from_int(2 * k)
             let g_dur = if default_g < max_g { default_g } else { max_g }
+            let g_vel = (chord_vel - 6).clamp(min=1, max=127)
             for gp in pending_grace {
               let g_pitch = resolve_pitch_in_bar(
                 gp, key, bar_accidentals, total_transpose,
@@ -695,7 +916,7 @@ pub fn compile_tune_to_midi(
                 whole_ticks,
                 channel,
                 g_pitch,
-                velocity,
+                g_vel,
               )
               main_onset = main_onset + g_dur
             }
@@ -703,18 +924,90 @@ pub fn compile_tune_to_midi(
             pending_grace = []
           }
 
-          for n in chord_spec.notes {
-            let raw_n_dur = n.duration * scale
-            let n_dur = if raw_n_dur > grace_stolen {
-              raw_n_dur - grace_stolen
-            } else {
-              raw_n_dur / Rat::from_int(2)
+          let is_arpeggio = pending_ornament is Some(Arpeggio)
+          let note_orn = if is_arpeggio { None } else { pending_ornament }
+          pending_ornament = None
+          pending_articulations.clear()
+
+          if is_arpeggio && chord_spec.notes.length() > 1 {
+            // Sort chord notes from lowest pitch to highest so arpeggio rolls upward
+            let ordered : Array[(Int32, NoteSpec)] = []
+            for n in chord_spec.notes {
+              let approx_alt = match n.pitch.accidental {
+                Some(a) => a.semitones()
+                None =>
+                  bar_accidentals
+                  .get((n.pitch.step, n.pitch.octave))
+                  .unwrap_or(key.alteration_for(n.pitch.step))
+              }
+              let approx_p = compute_midi_pitch(
+                n.pitch.step,
+                n.pitch.octave,
+                approx_alt,
+                transpose=total_transpose,
+              )
+              ordered.push((approx_p, n))
             }
-            let tied_out = chord_spec.tied || n.tied
-            schedule_or_tie_note(
-              n, main_onset, n_dur, key, bar_accidentals, total_transpose, channel,
-              velocity, tied_out, pending_ties, notes, events, whole_ticks,
-            )
+            ordered.sort_by((a, b) => a.0.compare(b.0))
+            let k = ordered.length()
+            let d32 = Rat::from_ints(1, 32)
+            let max_arp = (advance_dur - grace_stolen) / Rat::from_int(2 * k)
+            let arp_step = if d32 < max_arp { d32 } else { max_arp }
+            for i, pair in ordered {
+              let (_, n) = pair
+              let raw_n_dur = n.duration * scale
+              let base_dur = if raw_n_dur > grace_stolen {
+                raw_n_dur - grace_stolen
+              } else {
+                raw_n_dur / Rat::from_int(2)
+              }
+              let delay = arp_step * Rat::from_int(i)
+              let n_onset = main_onset + delay
+              let n_dur = if base_dur > delay {
+                base_dur - delay
+              } else {
+                base_dur / Rat::from_int(2)
+              }
+              let tied_out = chord_spec.tied || n.tied
+              schedule_or_tie_note(
+                n,
+                n_onset,
+                n_dur,
+                tail_gate,
+                None,
+                key,
+                bar_accidentals,
+                total_transpose,
+                channel,
+                chord_vel,
+                tied_out,
+                pending_ties,
+                notes,
+                events,
+                whole_ticks,
+              )
+            }
+          } else {
+            for i, n in chord_spec.notes {
+              let raw_n_dur = n.duration * scale
+              let n_dur = if raw_n_dur > grace_stolen {
+                raw_n_dur - grace_stolen
+              } else {
+                raw_n_dur / Rat::from_int(2)
+              }
+              let tied_out = chord_spec.tied || n.tied
+              // Apply melodic ornament (if any) only to the top/lead note of the chord
+              let orn_for_n = if i == chord_spec.notes.length() - 1 {
+                note_orn
+              } else {
+                None
+              }
+              schedule_or_tie_note(
+                n, main_onset, n_dur, tail_gate, orn_for_n, key, bar_accidentals,
+                total_transpose, channel, chord_vel, tied_out, pending_ties, notes,
+                events, whole_ticks,
+              )
+            }
           }
           flush_expired_ties(
             pending_ties,
@@ -725,6 +1018,7 @@ pub fn compile_tune_to_midi(
             flush_all=false,
           )
           time_whole = time_whole + advance_dur
+          bar_pos = bar_pos + advance_dur
         }
       }
     }
@@ -744,6 +1038,14 @@ pub fn compile_tune_to_midi(
       notes,
       events,
     })
+
+    if gchord && pending_gchord_track is None && gchord_segments.length() > 0 {
+      let gchord_ch = allocate_melodic_channel(used_channels, channel_cursor)
+      let init_gc_prog = gchord_segments[0].program
+      pending_gchord_track = synthesize_gchord_track(
+        gchord_segments, time_whole, gchord_ch, init_gc_prog, whole_ticks,
+      )
+    }
   }
 
   let tracks : Array[MidiTrack] = []
@@ -756,6 +1058,9 @@ pub fn compile_tune_to_midi(
   })
   for vt in voice_tracks {
     tracks.push(vt)
+  }
+  if pending_gchord_track is Some(gt) {
+    tracks.push(gt)
   }
   { format: 1, ticks_per_quarter, tracks, }
 }
