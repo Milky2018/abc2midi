@@ -1,6 +1,18 @@
 # abc2midi
 
-A zero-dependency [MoonBit](https://www.moonbitlang.com) library and CLI compiler that translates **ABC music notation** (`.abc`) into expressive, playable **Standard MIDI Files** (`.mid`, SMF Format 1).
+A zero-dependency [MoonBit](https://www.moonbitlang.com) library, CLI compiler, and **WebAssembly (`wasm-gc`) Browser Studio** that translates **ABC music notation** (`.abc`) into expressive, playable **Standard MIDI Files** (`.mid`, SMF Format 1).
+
+## Browser `wasm-gc` Studio
+
+The `web/` directory hosts a standalone browser playground powered directly by the compiled MoonBit `wasm-gc` binary (`cmd/wasm` -> `web/abc2midi.wasm`, ~116 KB, zero host imports) paired with a polyphonic General-MIDI-inspired Web Audio synthesizer, live Piano Roll visualizer, per-track Mute/Solo mixer, and one-click `.mid` export:
+
+```bash
+# Build the wasm-gc module into web/abc2midi.wasm
+bash scripts/build-web.sh
+
+# Serve locally and open http://localhost:8765
+python3 -m http.server 8765 -d web
+```
 
 ## Supported ABC & Expressive Performance Features
 

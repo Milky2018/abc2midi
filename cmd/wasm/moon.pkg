@@ -1,0 +1,9 @@
+import {
+  "Milky2018/abc2midi",
+  "moonbitlang/core/buffer",
+  "moonbitlang/core/encoding/utf8",
+}
+
+supported_targets = "wasm-gc+wasm+js"
+
+pkgtype(kind: "foreign_library")

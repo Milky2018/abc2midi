@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>abc2midi Studio — MoonBit Wasm-GC ABC Player</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">♪</div>
+        <div>
+          <h1>abc2midi <span class="brand-accent">Studio</span></h1>
+          <p class="brand-sub">MoonBit <code>wasm-gc</code> ABC Notation → SMF MIDI Compiler &amp; Web Audio Synth</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div id="wasm-badge" class="wasm-badge loading">
+          <span class="dot"></span>
+          <span id="wasm-status-text">Loading wasm-gc…</span>
+        </div>
+
+        <label class="field-inline">
+          <span>示例曲目</span>
+          <select id="preset-select" aria-label="Preset ABC score">
+            <option value="greensleeves">Greensleeves (Flute + GChord Guitar + Trills)</option>
+            <option value="ode_to_joy">Ode to Joy — Beethoven (2-Voice Piano)</option>
+            <option value="bach_minuet">Minuet in G — J.S. Bach (Harpsichord)</option>
+            <option value="irish_jig">The Kesh Jig (Irish Fiddle + Guitar 6/8)</option>
+            <option value="ornament_lab">Ornament &amp; Articulation Lab (Roll / Turn / Arpeggio)</option>
+          </select>
+        </label>
+
+        <label id="tune-select-wrap" class="field-inline hidden">
+          <span>曲集分曲</span>
+          <select id="tune-select" aria-label="Select tune in multi-tune ABC"></select>
+        </label>
+
+        <button id="download-wav-btn" class="btn btn-primary" type="button" disabled title="Render 44.1kHz Stereo WAV audio (opens directly in macOS QuickTime & Finder)">
+          🔊 导出 .wav
+        </button>
+
+        <button id="download-btn" class="btn btn-secondary" type="button" disabled title="Download Standard MIDI File for GarageBand / Logic / MuseScore">
+          ⬇ 下载 .mid
+        </button>
+      </div>
+    </header>
+
+    <section class="transport-bar" aria-label="Playback and compiler controls">
+      <div class="transport-left">
+        <button id="play-btn" class="btn btn-primary" type="button" disabled>
+          ▶ 播放
+        </button>
+        <button id="stop-btn" class="btn btn-ghost" type="button" disabled>
+          ⏹ 停止
+        </button>
+        <div class="vu-wrap" title="Real-time Web Audio output level">
+          <div id="vu-bar" class="vu-bar"></div>
+        </div>
+        <div class="time-readout">
+          <span id="current-time">0:00.0</span>
+          <span class="sep">/</span>
+          <span id="total-time">0:00.0</span>
+        </div>
+        <input
+          id="seek-slider"
+          class="seek-slider"
+          type="range"
+          min="0"
+          max="1000"
+          value="0"
+          aria-label="Playback position"
+        />
+        <label class="ctrl-item" title="Master synthesizer output volume">
+          <span>音量</span>
+          <input id="volume-slider" type="range" min="0" max="180" value="115" />
+        </label>
+      </div>
+
+      <div class="transport-right">
+        <label class="ctrl-item" title="Default GM instrument when a voice does not specify program=">
+          <span>默认音色</span>
+          <select id="default-prog">
+            <option value="0">Piano (0)</option>
+            <option value="6">Harpsichord (6)</option>
+            <option value="8">Celesta (8)</option>
+            <option value="19">Church Organ (19)</option>
+            <option value="24">Nylon Guitar (24)</option>
+            <option value="40">Violin / Fiddle (40)</option>
+            <option value="42">Cello (42)</option>
+            <option value="48">Strings (48)</option>
+            <option value="56">Trumpet (56)</option>
+            <option value="71">Clarinet (71)</option>
+            <option value="73">Flute (73)</option>
+          </select>
+        </label>
+
+        <label class="ctrl-item" title="General MIDI instrument for automatic GChord accompaniment">
+          <span>伴奏音色</span>
+          <select id="gchord-prog">
+            <option value="24" selected>Nylon Guitar (24)</option>
+            <option value="0">Grand Piano (0)</option>
+            <option value="25">Steel Guitar (25)</option>
+            <option value="45">Pizzicato (45)</option>
+            <option value="46">Concert Harp (46)</option>
+          </select>
+        </label>
+
+        <label class="ctrl-toggle" title="Enable automatic guitar chord accompaniment track">
+          <input id="gchord-toggle" type="checkbox" checked />
+          <span>GChord 伴奏</span>
+        </label>
+
+        <label class="ctrl-toggle" title="Enable metrical strong/weak beat velocity stress">
+          <input id="stress-toggle" type="checkbox" checked />
+          <span>强弱拍律动</span>
+        </label>
+
+        <label class="ctrl-item" title="Normal detached note gate (slurs remain 100%, staccato 50%)">
+          <span>Gate <strong id="gate-val">92%</strong></span>
+          <input id="gate-slider" type="range" min="40" max="100" value="92" />
+        </label>
+
+        <label class="ctrl-item" title="Global transposition in semitones">
+          <span>移调 <strong id="transpose-val">0</strong></span>
+          <input id="transpose-slider" type="range" min="-12" max="12" value="0" />
+        </label>
+
+        <label class="ctrl-item" title="Playback speed multiplier">
+          <span>倍速 <strong id="speed-val">1.0×</strong></span>
+          <input id="speed-slider" type="range" min="50" max="150" step="5" value="100" />
+        </label>
+      </div>
+    </section>
+
+    <main class="workspace">
+      <section class="pane editor-pane">
+        <div class="pane-header">
+          <div class="pane-title">
+            <span>ABC 乐谱源码</span>
+            <span class="hint">实时通过 Wasm-GC 编译 · <code>⌘/Ctrl + Enter</code> 播放</span>
+          </div>
+          <div id="compile-metrics" class="metrics-pill">—</div>
+        </div>
+
+        <div class="editor-container">
+          <div id="line-gutter" class="line-gutter" aria-hidden="true">1</div>
+          <textarea
+            id="abc-editor"
+            class="abc-editor"
+            spellcheck="false"
+            autocapitalize="off"
+            autocomplete="off"
+            aria-label="ABC notation source editor"
+          ></textarea>
+        </div>
+
+        <div id="error-banner" class="error-banner hidden" role="alert"></div>
+      </section>
+
+      <section class="pane visual-pane">
+        <div class="pane-header">
+          <div class="pane-title">
+            <span id="score-title">Loading…</span>
+            <span id="score-meta" class="hint"></span>
+          </div>
+          <div class="legend-hint">点击卷帘窗任意位置可跳转进度 · 亮度代表力度 (Velocity)</div>
+        </div>
+
+        <div id="roll-wrap" class="roll-wrap">
+          <canvas id="piano-roll"></canvas>
+        </div>
+
+        <div class="mixer-panel">
+          <div class="mixer-header">
+            <span>声部与自动伴奏音轨 (Tracks)</span>
+            <span id="midi-bytes-info" class="hint"></span>
+          </div>
+          <div id="track-list" class="track-list"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
