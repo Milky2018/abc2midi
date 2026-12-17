@@ -20,6 +20,33 @@ pub impl Show for AbcError with fn output(self : AbcError, logger : &Logger) -> 
 }
 
 ///|
+/// Non-fatal diagnostic warning produced during permissive parsing or bar-length linting.
+#derive(Debug, Eq, ToJson)
+pub struct AbcWarning {
+  line : Int32
+  col : Int32
+  voice_id : String?
+  bar_number : Int32?
+  message : String
+}
+
+///|
+pub impl Show for AbcWarning with fn output(self : AbcWarning, logger : &Logger) -> Unit {
+  match (self.voice_id, self.bar_number) {
+    (Some(v), Some(bar)) =>
+      logger.write_string("Warning [V:\{v}, bar \{bar}]: \{self.message}")
+    (Some(v), None) =>
+      logger.write_string(
+        "Warning [line \{self.line}:\{self.col}, V:\{v}]: \{self.message}",
+      )
+    _ =>
+      logger.write_string(
+        "Warning [line \{self.line}:\{self.col}]: \{self.message}",
+      )
+  }
+}
+
+///|
 /// Written pitch before key-signature / measure-accidental resolution.
 #derive(Debug, Eq, ToJson)
 pub struct PitchSpec {
@@ -73,6 +100,7 @@ pub struct VoiceDef {
   channel : Int32?
   transpose : Int32
   velocity : Int32?
+  percussion : Bool
 }
 
 ///|
@@ -85,6 +113,7 @@ pub fn VoiceDef::new(id : String) -> VoiceDef {
     channel: None,
     transpose: 0,
     velocity: None,
+    percussion: false,
   }
 }
 
@@ -112,6 +141,31 @@ pub(all) enum Ornament {
 }
 
 ///|
+/// Continuous dynamic hairpin markers (`!<(! ... !<)!` and `!>(! ... !>)!`).
+#derive(Debug, Eq, ToJson)
+pub(all) enum HairpinKind {
+  CrescendoStart
+  CrescendoEnd
+  DiminuendoStart
+  DiminuendoEnd
+}
+
+///|
+/// Score navigation markers for `D.C.`, `D.S.`, `Segno`, `Fine`, and `Coda` jumps.
+#derive(Debug, Eq, ToJson)
+pub(all) enum NavKind {
+  Segno
+  Coda
+  Fine
+  DaCapo
+  DaCapoAlFine
+  DaCapoAlCoda
+  DalSegno
+  DalSegnoAlFine
+  DalSegnoAlCoda
+}
+
+///|
 /// Mid-tune context changes inside a voice stream.
 #derive(Debug, Eq, ToJson)
 pub(all) enum InlineField {
@@ -119,10 +173,13 @@ pub(all) enum InlineField {
   Meter(Meter)
   UnitLength(Rat)
   Tempo(Tempo)
+  PartLabel(Char)
   MidiProgram(Int32)
   MidiChannel(Int32)
   MidiTranspose(Int32)
   MidiVelocity(Int32)
+  MidiDrumMap(pitch~ : PitchSpec, midi_note~ : Int32)
+  PercussionMode(Bool)
   GChordEnable(Bool)
   GChordPattern(String)
   GChordProgram(Int32)
@@ -141,8 +198,13 @@ pub(all) enum VoiceElement {
   BrokenRhythm(dir~ : BrokenDir, dots~ : Int32)
   SlurStart
   SlurEnd
+  VoiceOverlay
   ArticulationMark(Articulation)
   OrnamentMark(Ornament)
+  Hairpin(HairpinKind)
+  Pedal(Bool)
+  NavMarker(NavKind)
+  LyricSyllable(String)
   BarLine
   RepeatStart
   RepeatEnd
@@ -161,18 +223,22 @@ pub struct VoiceStream {
 }
 
 ///|
-/// Parsed ABC tune containing tune-wide headers and one or more voice streams.
+/// Parsed ABC tune containing tune-wide headers, optional `P:` part playback order,
+/// voice streams, and any non-fatal parse warnings.
 #derive(Debug, Eq, ToJson)
 pub struct AbcTune {
   reference : Int32
   titles : Array[String]
   composer : String?
+  part_order : Array[Char]
   meter : Meter
   unit_length : Rat
   tempo : Tempo
   key : KeySignature
   key_transpose : Int32
+  key_percussion : Bool
   voices : Array[VoiceStream]
+  warnings : Array[AbcWarning]
 }
 
 ///|
@@ -197,15 +263,26 @@ pub struct MidiNote {
 }
 
 ///|
+/// Timed lyric syllable on a MIDI timeline.
+#derive(Debug, Eq, ToJson)
+pub struct MidiLyric {
+  tick : Int32
+  text : String
+}
+
+///|
 /// Low-level MIDI event positioned at an absolute tick within a track.
 #derive(Debug, Eq, ToJson)
 pub(all) enum MidiEventKind {
   TrackName(String)
   Text(String)
+  Lyric(String)
   Tempo(Int32)
   TimeSignature(num~ : Int32, den_pow2~ : Int32, clocks_per_click~ : Int32)
   KeySignature(fifths~ : Int32, is_minor~ : Bool)
   ProgramChange(channel~ : Int32, program~ : Int32)
+  ControlChange(channel~ : Int32, controller~ : Int32, value~ : Int32)
+  PitchBend(channel~ : Int32, value~ : Int32)
   NoteOn(channel~ : Int32, pitch~ : Int32, velocity~ : Int32)
   NoteOff(channel~ : Int32, pitch~ : Int32, velocity~ : Int32)
 }
@@ -219,18 +296,19 @@ pub struct MidiEvent {
 }
 
 ///|
-/// A compiled MIDI track containing both structured notes and raw events.
+/// A compiled MIDI track containing structured notes, lyrics, and raw events.
 #derive(Debug, Eq, ToJson)
 pub struct MidiTrack {
   name : String
   channel : Int32?
   program : Int32?
   notes : Array[MidiNote]
+  lyrics : Array[MidiLyric]
   events : Array[MidiEvent]
 }
 
 ///|
-/// Complete Standard MIDI File (Format 1) representation in memory.
+/// Complete Standard MIDI File (Format 0 or Format 1) representation in memory.
 #derive(Debug, Eq, ToJson)
 pub struct MidiFile {
   format : Int32
@@ -249,6 +327,7 @@ pub struct MidiSummary {
   note_off_count : Int32
   total_ticks : Int32
   track_names : Array[String]
+  lyrics : Array[String]
   tempos_us : Array[Int32]
   programs : Array[Int32]
 }

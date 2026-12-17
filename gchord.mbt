@@ -471,6 +471,7 @@ fn synthesize_gchord_track(
       channel: Some(channel),
       program: Some(cur_prog),
       notes,
+      lyrics: [],
       events,
     })
   }

@@ -1,0 +1,312 @@
+///|
+fn expand_dc_ds_navigation(
+  linear : ArrayView[VoiceElement],
+) -> Array[VoiceElement] {
+  let mut has_nav = false
+  let mut segno_idx = 0
+  let mut found_segno = false
+  let coda_indices : Array[Int32] = []
+
+  for idx, elem in linear {
+    if elem is NavMarker(nav) {
+      match nav {
+        Segno =>
+          if !found_segno {
+            segno_idx = idx
+            found_segno = true
+          }
+        Coda => coda_indices.push(idx)
+        Fine => ()
+        DaCapo
+        | DaCapoAlFine
+        | DaCapoAlCoda
+        | DalSegno
+        | DalSegnoAlFine
+        | DalSegnoAlCoda => has_nav = true
+      }
+    }
+  }
+
+  if !has_nav {
+    let copy : Array[VoiceElement] = []
+    for e in linear {
+      copy.push(e)
+    }
+    return copy
+  }
+
+  let out : Array[VoiceElement] = []
+  let mut pc = 0
+  let mut jumped = false
+  let mut stop_at_fine = false
+  let mut jump_at_to_coda = false
+  let mut safety = 0
+  let max_steps = (linear.length() + 1) * 8
+
+  while pc < linear.length() && safety < max_steps {
+    safety += 1
+    match linear[pc] {
+      NavMarker(Fine) => {
+        if jumped && stop_at_fine {
+          break
+        }
+        pc += 1
+      }
+      NavMarker(Coda) => {
+        if jumped &&
+          jump_at_to_coda &&
+          coda_indices.length() >= 2 &&
+          pc == coda_indices[0] {
+          jump_at_to_coda = false
+          out.push(BarLine)
+          pc = coda_indices[coda_indices.length() - 1] + 1
+          continue
+        }
+        pc += 1
+      }
+      NavMarker(
+        DaCapo
+        | DaCapoAlFine
+        | DaCapoAlCoda
+        | DalSegno
+        | DalSegnoAlFine
+        | DalSegnoAlCoda as nav,
+      ) =>
+        if !jumped {
+          jumped = true
+          stop_at_fine = nav is (DaCapoAlFine | DalSegnoAlFine)
+          jump_at_to_coda = nav is (DaCapoAlCoda | DalSegnoAlCoda)
+          out.push(BarLine)
+          pc = match nav {
+            DalSegno | DalSegnoAlFine | DalSegnoAlCoda => segno_idx
+            _ => 0
+          }
+        } else if jump_at_to_coda && coda_indices.length() == 1 {
+          jump_at_to_coda = false
+          out.push(BarLine)
+          pc = coda_indices[0] + 1
+        } else {
+          pc += 1
+        }
+      other => {
+        out.push(other)
+        pc += 1
+      }
+    }
+  }
+  out
+}
+
+///|
+/// Expand `P:` part playback order, `|: ... :|` repeats / voltas, and
+/// `D.C.` / `D.S.` / `Segno` / `Fine` / `Coda` jumps into a linear element sequence.
+pub fn expand_voice_structure(
+  elements : ArrayView[VoiceElement],
+  part_order : ArrayView[Char],
+) -> Array[VoiceElement] {
+  if part_order.length() == 0 {
+    let rep = expand_repeats(elements)
+    return expand_dc_ds_navigation(rep)
+  }
+
+  let intro : Array[VoiceElement] = []
+  let sections : Map[Char, Array[VoiceElement]] = Map([])
+  let mut current_label : Char? = None
+
+  for elem in elements {
+    if elem is Field(PartLabel(ch)) {
+      current_label = Some(ch)
+      if !sections.contains(ch) {
+        sections[ch] = []
+      }
+    } else {
+      match current_label {
+        None => intro.push(elem)
+        Some(lbl) => if sections.get(lbl) is Some(arr) { arr.push(elem) }
+      }
+    }
+  }
+
+  // If header had `P:...` as descriptive text without body `P:X` labels, play linearly
+  if sections.length() == 0 {
+    let rep = expand_repeats(elements)
+    return expand_dc_ds_navigation(rep)
+  }
+
+  let assembled : Array[VoiceElement] = []
+  for e in expand_repeats(intro) {
+    assembled.push(e)
+  }
+  for part_ch in part_order {
+    if sections.get(part_ch) is Some(sec_elems) {
+      assembled.push(BarLine)
+      for e in expand_repeats(sec_elems) {
+        assembled.push(e)
+      }
+    }
+  }
+  expand_dc_ds_navigation(assembled)
+}
+
+///|
+/// Validate every voice of `tune` for measure-duration alignment against active `M:` meters
+/// (accounting for tuplets, broken rhythms, multi-measure rests, `&` voice overlays, and
+/// opening/closing pickup bars), returning all parse + lint warnings.
+pub fn lint_tune(tune : AbcTune) -> Array[AbcWarning] {
+  let warnings : Array[AbcWarning] = []
+  for w in tune.warnings {
+    warnings.push(w)
+  }
+
+  for voice in tune.voices {
+    let mut meter = tune.meter
+    let mut unit_length = tune.unit_length
+    let mut bar_number = 1
+    let mut bar_dur = Rat::zero()
+    let mut max_overlay_dur = Rat::zero()
+    let mut has_music_in_bar = false
+    let mut is_first_music_bar = true
+    let mut pickup_dur : Rat? = None
+    let mut tuplet_rem = 0
+    let mut tuplet_fac = Rat::one()
+    let mut next_broken : Rat? = None
+    let mut consumed_idx = -1
+
+    let elems = voice.elements
+    for idx, elem in elems {
+      if idx == consumed_idx {
+        continue
+      }
+      match elem {
+        VoiceOverlay => {
+          if bar_dur > max_overlay_dur {
+            max_overlay_dur = bar_dur
+          }
+          bar_dur = Rat::zero()
+        }
+        BarLine =>
+          if has_music_in_bar {
+            let eff = if max_overlay_dur > bar_dur {
+              max_overlay_dur
+            } else {
+              bar_dur
+            }
+            if !meter.is_free {
+              let expected = meter.measure_length()
+              if is_first_music_bar && eff < expected {
+                pickup_dur = Some(eff)
+              } else if eff != expected {
+                // Allow exact integer multiples caused by multi-measure rests `Z`
+                let ratio = eff / expected
+                let is_multi_bar = ratio.den == 1L && ratio.num >= 1L
+                // Check if this is the final bar complementing the opening pickup bar
+                let mut has_later_music = false
+                for k in (idx + 1)..<elems.length() {
+                  if elems[k] is (Note(_) | Chord(_) | Rest(..)) {
+                    has_later_music = true
+                    break
+                  }
+                }
+                let complements_pickup = match pickup_dur {
+                  Some(p) => !has_later_music && p + eff == expected
+                  None => false
+                }
+                if !is_multi_bar && !complements_pickup {
+                  warnings.push({
+                    line: 0,
+                    col: 0,
+                    voice_id: Some(voice.def.id),
+                    bar_number: Some(bar_number),
+                    message: "Bar \{bar_number} duration is \{eff}, expected \{expected} (M:\{meter.num}/\{meter.den})",
+                  })
+                }
+              }
+            }
+            bar_number += 1
+            bar_dur = Rat::zero()
+            max_overlay_dur = Rat::zero()
+            has_music_in_bar = false
+            is_first_music_bar = false
+          }
+        Field(Meter(new_m)) => {
+          meter = new_m
+          bar_dur = Rat::zero()
+          max_overlay_dur = Rat::zero()
+          has_music_in_bar = false
+        }
+        Field(UnitLength(new_l)) => unit_length = new_l
+        Tuplet(spec) => {
+          let p = if spec.p <= 0 { 3 } else { spec.p }
+          let q = spec.q.unwrap_or(default_tuplet_q(p, meter))
+          let r = spec.r.unwrap_or(p)
+          tuplet_rem = if r <= 0 { p } else { r }
+          tuplet_fac = Rat::from_ints(q, p)
+        }
+        Rest(duration~, multi_measure~) => {
+          has_music_in_bar = true
+          let d = if multi_measure {
+            duration * meter.measure_length()
+          } else {
+            let mut scale = unit_length
+            if tuplet_rem > 0 {
+              scale = scale * tuplet_fac
+              tuplet_rem -= 1
+            }
+            if next_broken is Some(bf) {
+              scale = scale * bf
+              next_broken = None
+            } else if peek_following_broken_rhythm(elems, idx + 1)
+              is Some((b_idx, dir, dots)) {
+              let (lf, rf) = broken_rhythm_factors(dir, dots)
+              scale = scale * lf
+              next_broken = Some(rf)
+              consumed_idx = b_idx
+            }
+            duration * scale
+          }
+          bar_dur = bar_dur + d
+        }
+        Note(n) => {
+          has_music_in_bar = true
+          let mut scale = unit_length
+          if tuplet_rem > 0 {
+            scale = scale * tuplet_fac
+            tuplet_rem -= 1
+          }
+          if next_broken is Some(bf) {
+            scale = scale * bf
+            next_broken = None
+          } else if peek_following_broken_rhythm(elems, idx + 1)
+            is Some((b_idx, dir, dots)) {
+            let (lf, rf) = broken_rhythm_factors(dir, dots)
+            scale = scale * lf
+            next_broken = Some(rf)
+            consumed_idx = b_idx
+          }
+          bar_dur = bar_dur + n.duration * scale
+        }
+        Chord(c) => {
+          has_music_in_bar = true
+          let mut scale = unit_length * c.duration
+          if tuplet_rem > 0 {
+            scale = scale * tuplet_fac
+            tuplet_rem -= 1
+          }
+          if next_broken is Some(bf) {
+            scale = scale * bf
+            next_broken = None
+          } else if peek_following_broken_rhythm(elems, idx + 1)
+            is Some((b_idx, dir, dots)) {
+            let (lf, rf) = broken_rhythm_factors(dir, dots)
+            scale = scale * lf
+            next_broken = Some(rf)
+            consumed_idx = b_idx
+          }
+          bar_dur = bar_dur + c.notes[0].duration * scale
+        }
+        _ => ()
+      }
+    }
+  }
+  warnings
+}

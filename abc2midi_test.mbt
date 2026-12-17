@@ -379,3 +379,199 @@ test "error reporting on malformed ABC and invalid MIDI binary" {
     _ => fail("Expected invalid MIDI bytes to raise InvalidMidiError")
   }
 }
+
+///|
+test "voice overlay & inside a single measure and barline reunion" {
+  let abc =
+    #|M:4/4
+    #|L:1/4
+    #|K:C
+    #|c2 d2 & E4 & C,4 | G4 |
+  let midi = @abc2midi.compile_abc_to_midi(abc, normal_gate_percent=100)
+  let notes = midi.tracks[1].notes
+  // 4 notes in bar 1 (C,4 at 0; E4 at 0; c2 at 0; d2 at 960) + G4 at 1920
+  assert_eq(notes.length(), 5)
+  assert_eq(
+    (notes[0].pitch, notes[0].start_tick, notes[0].duration_ticks),
+    (48, 0, 1920),
+  )
+  assert_eq(
+    (notes[1].pitch, notes[1].start_tick, notes[1].duration_ticks),
+    (64, 0, 1920),
+  )
+  assert_eq(
+    (notes[2].pitch, notes[2].start_tick, notes[2].duration_ticks),
+    (72, 0, 960),
+  )
+  assert_eq(
+    (notes[3].pitch, notes[3].start_tick, notes[3].duration_ticks),
+    (74, 960, 960),
+  )
+  assert_eq(
+    (notes[4].pitch, notes[4].start_tick, notes[4].duration_ticks),
+    (67, 1920, 1920),
+  )
+}
+
+///|
+test "P: part playback order, D.C. al Fine, and D.S. al Coda navigation" {
+  // P:(AB)2A -> plays A B A B A
+  let parts_abc =
+    #|X:1
+    #|T:Parts Test
+    #|P:(AB)2A
+    #|M:4/4
+    #|L:1/4
+    #|K:C
+    #|P:A
+    #|C4 |
+    #|P:B
+    #|G4 |
+  let m_parts = @abc2midi.compile_abc_to_midi(parts_abc)
+  assert_eq(pitches_of_voice(m_parts, 1), [60, 67, 60, 67, 60])
+
+  // D.C. al Fine: C | D !fine! | E !D.C.alFine! -> C D E C D
+  let dc_fine = @abc2midi.compile_abc_to_midi(
+    "L:1/4\nK:C\nC | D !fine! | E !D.C.alFine! |",
+  )
+  assert_eq(pitches_of_voice(dc_fine, 1), [60, 62, 64, 60, 62])
+
+  // D.S. al Coda: C | !segno! D !coda! | E !D.S.alCoda! | !coda! G -> C D E D G
+  let ds_coda = @abc2midi.compile_abc_to_midi(
+    "L:1/4\nK:C\nC | !segno! D !coda! | E !D.S.alCoda! | !coda! G |",
+  )
+  assert_eq(pitches_of_voice(ds_coda, 1), [60, 62, 64, 62, 67])
+}
+
+///|
+test "aligned w: lyrics across ties, melismas, and MidiFile::from_bytes round-trip" {
+  let abc =
+    #|X:1
+    #|T:Lyric Song
+    #|M:4/4
+    #|L:1/4
+    #|K:C
+    #|C D E- E | F G A B |
+    #|w: Twin-kle star, | how_ I shine!
+  let bytes = @abc2midi.compile_abc_to_midi_bytes(abc)
+  let decoded = @abc2midi.MidiFile::from_bytes(bytes)
+  let lyr = decoded.tracks[1].lyrics
+  let texts : Array[String] = []
+  let ticks : Array[Int32] = []
+  for item in lyr {
+    texts.push(item.text)
+    ticks.push(item.tick)
+  }
+  // `E- E` tied continuation skips consuming a syllable; `how_` underscore holds across `G`!
+  // `&` overlaid bass notes (`& C,2 G,2`) must NOT steal vocal lyrics from the next bar!
+  let abc_ov =
+    #|X:1
+    #|T:Overlay Lyric
+    #|M:4/4
+    #|L:1/4
+    #|K:C
+    #|C C G G & E,2 C2 | A A G2 |
+    #|w: Twin-kle twin-kle lit-tle star
+  let ov_decoded = @abc2midi.MidiFile::from_bytes(
+    @abc2midi.compile_abc_to_midi_bytes(abc_ov),
+  )
+  let ov_texts : Array[String] = []
+  for item in ov_decoded.tracks[1].lyrics {
+    ov_texts.push(item.text)
+  }
+  assert_eq(ov_texts, [
+    "Twin-", "kle ", "twin-", "kle ", "lit-", "tle ", "star ",
+  ])
+  assert_eq(texts, ["Twin-", "kle ", "star, ", "how ", "I ", "shine! "])
+  assert_eq(ticks, [0, 480, 960, 1920, 2880, 3360])
+}
+
+///|
+test "crescendo hairpins (CC11), sustain pedal (CC64), microtones (PitchBend), and percussion" {
+  let expr_abc =
+    #|M:4/4
+    #|L:1/4
+    #|K:C
+    #|!p! !ped! !<(! C D E F !<)! !ff! |!*! ^/F =F _/B =B |
+  let bytes = @abc2midi.compile_abc_to_midi_bytes(expr_abc, beat_stress=false)
+  let decoded = @abc2midi.MidiFile::from_bytes(bytes)
+  let trk = decoded.tracks[1]
+  // Crescendo velocities strictly increase across C D E F
+  assert_true(trk.notes[0].velocity < trk.notes[1].velocity)
+  assert_true(trk.notes[1].velocity < trk.notes[2].velocity)
+  assert_true(trk.notes[2].velocity < trk.notes[3].velocity)
+
+  let mut saw_ped_down = false
+  let mut saw_ped_up = false
+  let mut saw_cc11 = false
+  let bends : Array[Int32] = []
+  for ev in trk.events {
+    match ev.kind {
+      ControlChange(controller=64, value=127, ..) => saw_ped_down = true
+      ControlChange(controller=64, value=0, ..) => saw_ped_up = true
+      ControlChange(controller=11, ..) => saw_cc11 = true
+      PitchBend(value~, ..) => bends.push(value)
+      _ => ()
+    }
+  }
+  assert_true(saw_ped_down && saw_ped_up && saw_cc11)
+  // ^/F -> +1 quarter-tone (10240), =F -> 8192, _/B -> -1 quarter-tone (6144), =B -> 8192
+  assert_eq(bends, [10240, 8192, 6144, 8192])
+
+  // Percussion clef & drummap on Channel 10 (0-based channel 9)
+  let drum_abc =
+    #|X:1
+    #|T:Drums
+    #|M:4/4
+    #|L:1/4
+    #|%%MIDI drummap g 56
+    #|K:C clef=perc
+    #|F ^g c g |
+  let drum_midi = @abc2midi.compile_abc_to_midi(drum_abc)
+  assert_eq(drum_midi.tracks[1].channel, Some(9))
+  // F4 -> Bass Drum 1 (36), ^g5 -> Closed Hi-Hat (42), c5 -> Acoustic Snare (38), g5 -> custom Cowbell (56)
+  assert_eq(pitches_of_voice(drum_midi, 1), [36, 42, 38, 56])
+}
+
+///|
+test "pure MoonBit WAV synthesis, bar-length linter, and permissive warning recovery" {
+  // Synthesize stereo WAV for melodic + drum score and verify RIFF WAVE header & non-zero audio energy
+  let band_abc =
+    #|X:1
+    #|T:Mini WAV Test
+    #|M:4/4
+    #|L:1/4
+    #|Q:1/4=240
+    #|V:1 program=0
+    #|V:2 clef=perc
+    #|K:C
+    #|V:1
+    #|"C" C E G c |
+    #|V:2
+    #|F ^g c ^g |
+  let wav = @abc2midi.compile_abc_to_wav_bytes(band_abc, sample_rate=22050)
+  assert_eq(wav[0:4], b"RIFF")
+  assert_eq(wav[8:12], b"WAVE")
+  assert_true(wav.length() > 44 + 4000)
+  let mut non_zero_samples = 0
+  for i = 44; i + 1 < wav.length(); i = i + 2 {
+    if wav[i] != 0 || wav[i + 1] != 0 {
+      non_zero_samples += 1
+    }
+  }
+  assert_true(non_zero_samples > 1000)
+
+  // Bar-length linter: flags an incomplete 3-beat interior bar in M:4/4, while allowing valid pickup bar
+  let bad_bars = @abc2midi.parse_abc(
+    "M:4/4\nL:1/4\nK:C\nG | C D E F | C D E | G3 |",
+  )
+  let lint_warns = @abc2midi.lint_tune(bad_bars)
+  assert_eq(lint_warns.length(), 1)
+  assert_eq(lint_warns[0].bar_number, Some(3))
+
+  // Permissive recovery (`strict=false`): recovers from unknown stray symbols like `$` or `@`
+  let messy = @abc2midi.parse_abc("K:C\nC $ D @ E F |", strict=false)
+  assert_eq(messy.warnings.length(), 2)
+  let messy_midi = @abc2midi.compile_tune_to_midi(messy)
+  assert_eq(pitches_of_voice(messy_midi, 1), [60, 62, 64, 65])
+}

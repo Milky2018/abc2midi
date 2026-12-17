@@ -23,7 +23,10 @@ fn event_priority(kind : MidiEventKind) -> Int32 {
     KeySignature(..) => 4
     Tempo(_) => 5
     ProgramChange(..) => 6
-    NoteOn(..) => 7
+    ControlChange(..) => 7
+    PitchBend(..) => 8
+    Lyric(_) => 9
+    NoteOn(..) => 10
   }
 }
 
@@ -41,6 +44,13 @@ fn encode_event_payload(buf : @buffer.Buffer, kind : MidiEventKind) -> Unit {
       let utf8_bytes = @utf8.encode(text)
       buf.write_byte(0xFF)
       buf.write_byte(0x01)
+      write_vlq(buf, utf8_bytes.length())
+      buf.write_bytesview(utf8_bytes)
+    }
+    Lyric(syllable) => {
+      let utf8_bytes = @utf8.encode(syllable)
+      buf.write_byte(0xFF)
+      buf.write_byte(0x05)
       write_vlq(buf, utf8_bytes.length())
       buf.write_bytesview(utf8_bytes)
     }
@@ -72,6 +82,17 @@ fn encode_event_payload(buf : @buffer.Buffer, kind : MidiEventKind) -> Unit {
     ProgramChange(channel~, program~) => {
       buf.write_byte((0xC0 | (channel & 0x0F)).to_byte())
       buf.write_byte((program & 0x7F).to_byte())
+    }
+    ControlChange(channel~, controller~, value~) => {
+      buf.write_byte((0xB0 | (channel & 0x0F)).to_byte())
+      buf.write_byte((controller & 0x7F).to_byte())
+      buf.write_byte((value & 0x7F).to_byte())
+    }
+    PitchBend(channel~, value~) => {
+      let v = value.clamp(min=0, max=16383)
+      buf.write_byte((0xE0 | (channel & 0x0F)).to_byte())
+      buf.write_byte((v & 0x7F).to_byte())
+      buf.write_byte(((v >> 7) & 0x7F).to_byte())
     }
     NoteOn(channel~, pitch~, velocity~) => {
       buf.write_byte((0x90 | (channel & 0x0F)).to_byte())
@@ -130,14 +151,12 @@ fn encode_track_chunk(track : MidiTrack) -> Bytes {
 /// Serialize this `MidiFile` into Standard MIDI File (`.mid`) binary bytes.
 pub fn MidiFile::to_bytes(self : MidiFile) -> Bytes {
   let out = @buffer.Buffer(capacity=1024)
-  // Header chunk `MThd`
   out.write_bytesview(b"MThd")
   out.write_int_be(6)
   out.write_uint16_be(self.format.to_uint16())
   out.write_uint16_be(self.tracks.length().to_uint16())
   out.write_uint16_be(self.ticks_per_quarter.to_uint16())
 
-  // Track chunks `MTrk`
   for track in self.tracks {
     let body_bytes = encode_track_chunk(track)
     out.write_bytesview(b"MTrk")
@@ -245,8 +264,9 @@ fn read_vlq(
 }
 
 ///|
-/// Parse and validate a binary Standard MIDI File (`.mid`), returning a structural summary.
-pub fn inspect_midi_bytes(data : BytesView) -> MidiSummary raise AbcError {
+/// Decode a binary Standard MIDI File (`.mid`, SMF Format 0 or Format 1) back into a full
+/// structured `MidiFile` with reconstructed `MidiEvent`s, paired `MidiNote`s, and `MidiLyric`s.
+pub fn MidiFile::from_bytes(data : BytesView) -> MidiFile raise AbcError {
   if data.length() < 14 {
     raise InvalidMidiError(message="MIDI data shorter than 14-byte MThd header")
   }
@@ -262,12 +282,7 @@ pub fn inspect_midi_bytes(data : BytesView) -> MidiSummary raise AbcError {
   let ticks_per_quarter = read_u16_be(data, 12)
 
   let mut pos = 8 + hdr_len
-  let mut note_on_count = 0
-  let mut note_off_count = 0
-  let mut total_ticks = 0
-  let track_names : Array[String] = []
-  let tempos_us : Array[Int32] = []
-  let programs : Array[Int32] = []
+  let tracks : Array[MidiTrack] = []
 
   for t in 0..<track_count {
     if pos + 8 > data.length() {
@@ -289,6 +304,14 @@ pub fn inspect_midi_bytes(data : BytesView) -> MidiSummary raise AbcError {
     let mut tick = 0
     let mut running_status = 0
     let mut saw_eot = false
+    let mut trk_name = "Track \{t}"
+    let mut trk_channel : Int32? = None
+    let mut trk_program : Int32? = None
+    let events : Array[MidiEvent] = []
+    let notes : Array[MidiNote] = []
+    let lyrics : Array[MidiLyric] = []
+    // Active NoteOn FIFO queues keyed by `(channel, pitch)` -> `Array[(start_tick, velocity)]`
+    let active_on : Map[(Int32, Int32), Array[(Int32, Int32)]] = Map([])
 
     while cur < trk_end {
       let (delta, next_cur) = read_vlq(data, cur, trk_end)
@@ -327,25 +350,60 @@ pub fn inspect_midi_bytes(data : BytesView) -> MidiSummary raise AbcError {
             message="Meta event payload overflows track \{t}",
           )
         }
-        if meta_type == 0x03 {
-          let name = @utf8.decode(data[payload_start:payload_end]) catch {
-            _ => "<non-utf8>"
+        let payload = data[payload_start:payload_end]
+        match meta_type {
+          0x01 => {
+            let txt = @utf8.decode(payload) catch { _ => "<non-utf8>" }
+            events.push({ tick, kind: Text(txt), })
           }
-          track_names.push(name)
-        } else if meta_type == 0x51 && meta_len == 3 {
-          let us = (data[payload_start].to_int() << 16) |
-            (data[payload_start + 1].to_int() << 8) |
-            data[payload_start + 2].to_int()
-          tempos_us.push(us)
-        } else if meta_type == 0x2F {
-          saw_eot = true
+          0x03 => {
+            let nm = @utf8.decode(payload) catch { _ => "<non-utf8>" }
+            trk_name = nm
+            events.push({ tick, kind: TrackName(nm), })
+          }
+          0x05 => {
+            let lyr = @utf8.decode(payload) catch { _ => "<non-utf8>" }
+            lyrics.push({ tick, text: lyr, })
+            events.push({ tick, kind: Lyric(lyr), })
+          }
+          0x51 if meta_len == 3 => {
+            let us = (payload[0].to_int() << 16) |
+              (payload[1].to_int() << 8) |
+              payload[2].to_int()
+            events.push({ tick, kind: Tempo(us), })
+          }
+          0x58 if meta_len >= 3 => {
+            let nn = payload[0].to_int()
+            let dd = payload[1].to_int()
+            let cc = payload[2].to_int()
+            events.push({
+              tick,
+              kind: TimeSignature(num=nn, den_pow2=dd, clocks_per_click=cc),
+            })
+          }
+          0x59 if meta_len >= 2 => {
+            let raw_sf = payload[0].to_int()
+            let fifths = if raw_sf >= 128 { raw_sf - 256 } else { raw_sf }
+            let is_minor = payload[1].to_int() != 0
+            events.push({ tick, kind: KeySignature(fifths~, is_minor~), })
+          }
+          0x2F => saw_eot = true
+          _ => ()
         }
         cur = payload_end
       } else if status == 0xF0 || status == 0xF7 {
         let (sysex_len, payload_start) = read_vlq(data, cur, trk_end)
-        cur = payload_start + sysex_len
+        let payload_end = payload_start + sysex_len
+        if payload_end > trk_end {
+          raise InvalidMidiError(message="SysEx overflows track \{t}")
+        }
+        cur = payload_end
       } else {
         let high = status & 0xF0
+        let ch = status & 0x0F
+        if trk_channel is None {
+          trk_channel = Some(ch)
+        }
         if high == 0xC0 || high == 0xD0 {
           if cur + 1 > trk_end {
             raise InvalidMidiError(
@@ -355,7 +413,8 @@ pub fn inspect_midi_bytes(data : BytesView) -> MidiSummary raise AbcError {
           let d1 = data[cur].to_int()
           cur += 1
           if high == 0xC0 {
-            programs.push(d1)
+            trk_program = Some(d1)
+            events.push({ tick, kind: ProgramChange(channel=ch, program=d1), })
           }
         } else {
           if cur + 2 > trk_end {
@@ -363,17 +422,69 @@ pub fn inspect_midi_bytes(data : BytesView) -> MidiSummary raise AbcError {
               message="Truncated 2-byte channel message in track \{t}",
             )
           }
-          let _pitch = data[cur].to_int()
-          let vel = data[cur + 1].to_int()
+          let d1 = data[cur].to_int()
+          let d2 = data[cur + 1].to_int()
           cur += 2
-          if high == 0x90 {
-            if vel > 0 {
-              note_on_count += 1
-            } else {
-              note_off_count += 1
+          match high {
+            0x90 =>
+              if d2 > 0 {
+                events.push({
+                  tick,
+                  kind: NoteOn(channel=ch, pitch=d1, velocity=d2),
+                })
+                let q = match active_on.get((ch, d1)) {
+                  Some(arr) => arr
+                  None => {
+                    let arr : Array[(Int32, Int32)] = []
+                    active_on[(ch, d1)] = arr
+                    arr
+                  }
+                }
+                q.push((tick, d2))
+              } else {
+                events.push({
+                  tick,
+                  kind: NoteOff(channel=ch, pitch=d1, velocity=0),
+                })
+                if active_on.get((ch, d1)) is Some(q) && q.length() > 0 {
+                  let (st, vel) = q.remove(0)
+                  let dur = if tick > st { tick - st } else { 1 }
+                  notes.push({
+                    start_tick: st,
+                    duration_ticks: dur,
+                    channel: ch,
+                    pitch: d1,
+                    velocity: vel,
+                  })
+                }
+              }
+            0x80 => {
+              events.push({
+                tick,
+                kind: NoteOff(channel=ch, pitch=d1, velocity=d2),
+              })
+              if active_on.get((ch, d1)) is Some(q) && q.length() > 0 {
+                let (st, vel) = q.remove(0)
+                let dur = if tick > st { tick - st } else { 1 }
+                notes.push({
+                  start_tick: st,
+                  duration_ticks: dur,
+                  channel: ch,
+                  pitch: d1,
+                  velocity: vel,
+                })
+              }
             }
-          } else if high == 0x80 {
-            note_off_count += 1
+            0xB0 =>
+              events.push({
+                tick,
+                kind: ControlChange(channel=ch, controller=d1, value=d2),
+              })
+            0xE0 => {
+              let bend = (d1 & 0x7F) | ((d2 & 0x7F) << 7)
+              events.push({ tick, kind: PitchBend(channel=ch, value=bend), })
+            }
+            _ => ()
           }
         }
       }
@@ -384,20 +495,61 @@ pub fn inspect_midi_bytes(data : BytesView) -> MidiSummary raise AbcError {
         message="Track \{t} missing End-of-Track meta event",
       )
     }
-    if tick > total_ticks {
-      total_ticks = tick
-    }
+    notes.sort_by((a, b) => {
+      if a.start_tick != b.start_tick {
+        a.start_tick.compare(b.start_tick)
+      } else {
+        a.pitch.compare(b.pitch)
+      }
+    })
+    tracks.push({
+      name: trk_name,
+      channel: trk_channel,
+      program: trk_program,
+      notes,
+      lyrics,
+      events,
+    })
     pos = trk_end
   }
 
+  { format, ticks_per_quarter, tracks, }
+}
+
+///|
+/// Parse and validate a binary Standard MIDI File (`.mid`), returning a structural summary.
+pub fn inspect_midi_bytes(data : BytesView) -> MidiSummary raise AbcError {
+  let decoded = MidiFile::from_bytes(data)
+  let mut note_on_count = 0
+  let mut note_off_count = 0
+  let track_names : Array[String] = []
+  let lyrics : Array[String] = []
+  let tempos_us : Array[Int32] = []
+  let programs : Array[Int32] = []
+
+  for trk in decoded.tracks {
+    for ev in trk.events {
+      match ev.kind {
+        TrackName(nm) => track_names.push(nm)
+        Lyric(lyr) => lyrics.push(lyr)
+        Tempo(us) => tempos_us.push(us)
+        ProgramChange(program~, ..) => programs.push(program)
+        NoteOn(..) => note_on_count += 1
+        NoteOff(..) => note_off_count += 1
+        _ => ()
+      }
+    }
+  }
+
   {
-    format,
-    track_count,
-    ticks_per_quarter,
+    format: decoded.format,
+    track_count: decoded.tracks.length(),
+    ticks_per_quarter: decoded.ticks_per_quarter,
     note_on_count,
     note_off_count,
-    total_ticks,
+    total_ticks: decoded.total_ticks(),
     track_names,
+    lyrics,
     tempos_us,
     programs,
   }

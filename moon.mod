@@ -11,7 +11,7 @@
 
 name = "Milky2018/abc2midi"
 
-version = "0.1.0"
+version = "1.0.0"
 
 readme = "README.mbt.md"
 
@@ -23,7 +23,7 @@ keywords = [ "abc", "midi", "music", "compiler" ]
 
 preferred_target = "native"
 
-description = "Compile ABC music notation into playable Standard MIDI Files (.mid)"
+description = "Compile ABC 2.1 music notation into playable Standard MIDI Files (.mid) and stereo WAV audio (.wav)"
 
 import {
 }

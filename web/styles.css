@@ -155,8 +155,8 @@ select {
   color: var(--text-main);
   border: 1px solid var(--border);
   border-radius: 6px;
-  padding: 5px 8px;
-  font-size: 12.5px;
+  padding: 4px 7px;
+  font-size: 12px;
   outline: none;
   cursor: pointer;
 }
@@ -281,14 +281,14 @@ select:focus {
 .transport-right {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px 10px;
   flex-wrap: wrap;
 }
 
 .ctrl-item {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   font-size: 12px;
   color: var(--text-muted);
 }
@@ -296,12 +296,12 @@ select:focus {
 .ctrl-item strong {
   color: var(--text-main);
   font-family: var(--font-mono);
-  min-width: 32px;
+  min-width: 28px;
   display: inline-block;
 }
 
 .ctrl-item input[type="range"] {
-  width: 72px;
+  width: 56px;
   accent-color: var(--accent);
   cursor: pointer;
 }
@@ -433,6 +433,49 @@ select:focus {
   color: #fecdd3;
   font-family: var(--font-mono);
   font-size: 12px;
+}
+
+.warning-banner {
+  padding: 6px 14px;
+  background: rgba(245, 166, 35, 0.12);
+  border-top: 1px solid rgba(245, 166, 35, 0.35);
+  color: #fde68a;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  max-height: 68px;
+  overflow-y: auto;
+}
+
+.lyric-bar {
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--border);
+  background: #101521;
+  font-size: 13px;
+  line-height: 1.45;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 4px;
+  align-items: center;
+  max-height: 78px;
+  flex-shrink: 0;
+  overflow-y: auto;
+}
+
+.lyric-syl {
+  color: var(--text-muted);
+  padding: 1px 4px;
+  border-radius: 4px;
+  transition: all 0.1s ease;
+}
+
+.lyric-syl.sung {
+  color: var(--text-main);
+}
+
+.lyric-syl.active {
+  color: #0b0e14;
+  background: var(--accent);
+  font-weight: 700;
 }
 
 .roll-wrap {

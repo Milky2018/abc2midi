@@ -27,6 +27,7 @@
           <span>示例曲目</span>
           <select id="preset-select" aria-label="Preset ABC score">
             <option value="greensleeves">Greensleeves (Flute + GChord Guitar + Trills)</option>
+            <option value="full_band">Twinkle Band v1.0 (w: Lyrics + &amp; Overlay + P:ABA + Drums)</option>
             <option value="ode_to_joy">Ode to Joy — Beethoven (2-Voice Piano)</option>
             <option value="bach_minuet">Minuet in G — J.S. Bach (Harpsichord)</option>
             <option value="irish_jig">The Kesh Jig (Irish Fiddle + Guitar 6/8)</option>
@@ -119,6 +120,11 @@
           <span>强弱拍律动</span>
         </label>
 
+        <label class="ctrl-toggle" title="Permissive recovery mode for non-standard wild ABC notation">
+          <input id="permissive-toggle" type="checkbox" />
+          <span>容错模式</span>
+        </label>
+
         <label class="ctrl-item" title="Normal detached note gate (slurs remain 100%, staccato 50%)">
           <span>Gate <strong id="gate-val">92%</strong></span>
           <input id="gate-slider" type="range" min="40" max="100" value="92" />
@@ -158,6 +164,7 @@
           ></textarea>
         </div>
 
+        <div id="warning-banner" class="warning-banner hidden" role="status"></div>
         <div id="error-banner" class="error-banner hidden" role="alert"></div>
       </section>
 
@@ -169,6 +176,8 @@
           </div>
           <div class="legend-hint">点击卷帘窗任意位置可跳转进度 · 亮度代表力度 (Velocity)</div>
         </div>
+
+        <div id="lyric-bar" class="lyric-bar hidden" aria-live="polite"></div>
 
         <div id="roll-wrap" class="roll-wrap">
           <canvas id="piano-roll"></canvas>

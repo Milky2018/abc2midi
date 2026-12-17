@@ -32,8 +32,9 @@ export function gmProgramName(prog) {
   return `GM Program ${prog}`;
 }
 
-function midiToFreq(pitch) {
-  return 440 * Math.pow(2, (pitch - 69) / 12);
+function midiToFreq(pitch, bend = 8192) {
+  const bendSemis = ((bend ?? 8192) - 8192) / 4096;
+  return 440 * Math.pow(2, (pitch + bendSemis - 69) / 12);
 }
 
 // Build a piece-wise linear tick <-> seconds timeline from the conductor Tempo Map
@@ -157,10 +158,118 @@ function createSynthBus(audioCtx, volumeValue = 1.0, withAnalyser = false) {
   return { masterGain, dryBus, reverbSend, analyser };
 }
 
+function createNoiseBuffer(audioCtx, durationSec = 0.8) {
+  const rate = audioCtx.sampleRate;
+  const len = Math.floor(rate * durationSec);
+  const buf = audioCtx.createBuffer(1, len, rate);
+  const data = buf.getChannelData(0);
+  let seed = 0x517cc1b7;
+  for (let i = 0; i < len; i++) {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    data[i] = (seed / 0xffffffff) * 2 - 1;
+  }
+  return buf;
+}
+
+function scheduleDrumOnBus(ctx, dryBus, reverbSend, noiseBuf, pitch, velocity, when) {
+  const velNorm = Math.max(0.1, Math.min(1.0, velocity / 127));
+  const peak = Math.pow(velNorm, 1.15) * 0.58;
+  const envGain = ctx.createGain();
+  const sources = [];
+
+  if (pitch === 35 || pitch === 36) {
+    // Bass Drum: rapid exponential pitch drop 155 Hz -> 46 Hz
+    const osc = ctx.createOscillator();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(155, when);
+    osc.frequency.exponentialRampToValueAtTime(46, when + 0.055);
+
+    envGain.gain.setValueAtTime(peak * 1.35, when);
+    envGain.gain.exponentialRampToValueAtTime(0.0001, when + 0.24);
+
+    osc.connect(envGain);
+    envGain.connect(dryBus);
+    osc.start(when);
+    osc.stop(when + 0.25);
+    sources.push(osc);
+  } else if (pitch === 38 || pitch === 40 || pitch === 39 || pitch === 37) {
+    // Snare / Clap / Rimshot: filtered noise burst + 185 Hz shell body
+    const noise = ctx.createBufferSource();
+    noise.buffer = noiseBuf;
+    const bp = ctx.createBiquadFilter();
+    bp.type = "highpass";
+    bp.frequency.setValueAtTime(750, when);
+
+    const bodyOsc = ctx.createOscillator();
+    bodyOsc.type = "triangle";
+    bodyOsc.frequency.setValueAtTime(188, when);
+    const bodyGain = ctx.createGain();
+    bodyGain.gain.setValueAtTime(peak * 0.55, when);
+    bodyGain.gain.exponentialRampToValueAtTime(0.0001, when + 0.09);
+
+    envGain.gain.setValueAtTime(peak * 0.85, when);
+    envGain.gain.exponentialRampToValueAtTime(0.0001, when + 0.19);
+
+    noise.connect(bp);
+    bp.connect(envGain);
+    bodyOsc.connect(bodyGain);
+    bodyGain.connect(dryBus);
+    envGain.connect(dryBus);
+    envGain.connect(reverbSend);
+
+    noise.start(when);
+    noise.stop(when + 0.21);
+    bodyOsc.start(when);
+    bodyOsc.stop(when + 0.11);
+    sources.push(noise, bodyOsc);
+  } else if (pitch === 42 || pitch === 44 || pitch === 46 || pitch === 49 || pitch === 51 || pitch === 53) {
+    // Hi-Hats & Cymbals
+    const dur = pitch === 42 || pitch === 44 ? 0.085 : pitch === 46 ? 0.32 : 0.65;
+    const noise = ctx.createBufferSource();
+    noise.buffer = noiseBuf;
+    const hp = ctx.createBiquadFilter();
+    hp.type = "highpass";
+    hp.frequency.setValueAtTime(5200, when);
+
+    envGain.gain.setValueAtTime(peak * 0.52, when);
+    envGain.gain.exponentialRampToValueAtTime(0.0001, when + dur);
+
+    noise.connect(hp);
+    hp.connect(envGain);
+    envGain.connect(dryBus);
+    envGain.connect(reverbSend);
+
+    noise.start(when);
+    noise.stop(when + dur + 0.02);
+    sources.push(noise);
+  } else {
+    // Toms & general percussion
+    const baseF = 85 + Math.max(0, Math.min(30, pitch - 41)) * 6.5;
+    const osc = ctx.createOscillator();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(baseF * 1.45, when);
+    osc.frequency.exponentialRampToValueAtTime(baseF, when + 0.06);
+
+    envGain.gain.setValueAtTime(peak * 0.95, when);
+    envGain.gain.exponentialRampToValueAtTime(0.0001, when + 0.24);
+
+    osc.connect(envGain);
+    envGain.connect(dryBus);
+    envGain.connect(reverbSend);
+    osc.start(when);
+    osc.stop(when + 0.26);
+    sources.push(osc);
+  }
+  return { oscs: sources, gain: envGain, panner: envGain };
+}
+
 // Schedule a single note onto any AudioContext or OfflineAudioContext with strictly monotonic envelope times
-function scheduleVoiceOnBus(ctx, dryBus, reverbSend, program, pitch, velocity, when, rawDur, trackIdx) {
+function scheduleVoiceOnBus(ctx, dryBus, reverbSend, noiseBuf, channel, program, pitch, bend, velocity, when, rawDur, trackIdx) {
+  if (channel === 9) {
+    return scheduleDrumOnBus(ctx, dryBus, reverbSend, noiseBuf, pitch, velocity, when);
+  }
   const dur = Math.max(0.018, rawDur);
-  const freq = midiToFreq(pitch);
+  const freq = midiToFreq(pitch, bend);
   const velNorm = Math.max(0.1, Math.min(1.0, velocity / 127));
 
   const panner = ctx.createStereoPanner();
@@ -438,6 +547,7 @@ export class WebMidiSynth {
     this.masterGain = null;
     this.dryBus = null;
     this.reverbSend = null;
+    this.noiseBuf = null;
     this.analyser = null;
     this.meterBuf = new Float32Array(256);
     this.activeNodes = new Set();
@@ -465,6 +575,7 @@ export class WebMidiSynth {
       this.masterGain = bus.masterGain;
       this.dryBus = bus.dryBus;
       this.reverbSend = bus.reverbSend;
+      this.noiseBuf = createNoiseBuffer(this.ctx);
       this.analyser = bus.analyser;
     }
     if (this.ctx.state !== "running") {
@@ -510,13 +621,17 @@ export class WebMidiSynth {
     const notes = [];
     score.tracks.forEach((trk, trackIdx) => {
       const program = trk.program || 0;
+      const trackCh = trk.channel ?? 0;
       for (const n of trk.notes) {
         const startSec = this.timeline.tickToSec(n.start_tick);
-        const endSec = this.timeline.tickToSec(n.start_tick + n.duration_ticks);
+        const soundTicks = n.sound_ticks ?? n.duration_ticks;
+        const endSec = this.timeline.tickToSec(n.start_tick + soundTicks);
         notes.push({
           trackIdx,
+          channel: n.channel ?? trackCh,
           program,
           pitch: n.pitch,
+          bend: n.bend ?? 8192,
           velocity: n.velocity,
           startTick: n.start_tick,
           endTick: n.start_tick + n.duration_ticks,
@@ -663,8 +778,11 @@ export class WebMidiSynth {
         this.ctx,
         this.dryBus,
         this.reverbSend,
+        this.noiseBuf,
+        note.channel,
         note.program,
         note.pitch,
+        note.bend,
         note.velocity,
         Math.max(this.ctx.currentTime, wallWhen),
         wallDur,
@@ -695,6 +813,7 @@ export class WebMidiSynth {
     const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
     const offCtx = new OfflineCtx(2, totalFrames, sampleRate);
     const bus = createSynthBus(offCtx, this.volume, false);
+    const offNoise = createNoiseBuffer(offCtx);
 
     for (const note of this.flatNotes) {
       if (!this.isTrackAudible(note.trackIdx)) continue;
@@ -702,8 +821,11 @@ export class WebMidiSynth {
         offCtx,
         bus.dryBus,
         bus.reverbSend,
+        offNoise,
+        note.channel,
         note.program,
         note.pitch,
+        note.bend,
         note.velocity,
         0.03 + note.startSec / this.speed,
         note.durSec / this.speed,

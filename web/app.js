@@ -15,6 +15,29 @@ A | "Am" (c2 d) (e>f e) | "G" (d2 B) (G>A B) | "Am" (c2 A) (A>^G A) | "E7" .B2 ^
 "C" (g3 g>^f e) | "G" (d2 B) (G>A B) | "Am" (c2 A) (A>^G A) | "E7" .B2 ^G E3 |
 "C" (g3 g>^f e) | "G" (d2 B) (G>A B) | "Am" (c>B A) "E7" (!trill!^G>^F G) | "Am" !fermata!A6 |]`,
 
+  full_band: `X:1
+T:Twinkle Ensemble (w: Lyrics + & Overlay + P:ABA + Drums + Pedal)
+C:Traditional / MoonBit v1.0 Showcase
+P:ABA
+M:4/4
+L:1/4
+Q:1/4=112
+V:1 name="Piano & Vocal (& Overlay)" program=0 velocity=86
+V:drums name="Drum Kit" clef=perc velocity=76
+K:C
+P:A
+V:1
+!ped! "C" C C G G & E,2 C2 |!*! "F" A A "C" G2 & F,2 E,2 |!<(! "F" F F "C" E E!<)! | "G7" D D "C" C2 |]
+w: Twin-kle twin-kle lit-tle star, how I won-der what you are!
+V:drums
+F ^g c ^g | F ^g c ^g | F ^g c ^g | F c [F^a]2 |]
+P:B
+V:1
+!mf! "C" G G "F" F F | "C" E E "G7" D2 |!>(! "C" G G "F" F F!>)! | "C" E E "G7" D2 ||
+w: Up a-bove the world so high, like a dia-mond in the sky,
+V:drums
+F ^g c ^g | F ^g c ^g | F ^g c ^g | F c ^a2 ||`,
+
   ode_to_joy: `X:1
 T:Ode to Joy
 C:Ludwig van Beethoven
@@ -125,6 +148,7 @@ const defaultProgEl = document.getElementById("default-prog");
 const gchordProgEl = document.getElementById("gchord-prog");
 const gchordToggle = document.getElementById("gchord-toggle");
 const stressToggle = document.getElementById("stress-toggle");
+const permissiveToggle = document.getElementById("permissive-toggle");
 const gateSlider = document.getElementById("gate-slider");
 const gateVal = document.getElementById("gate-val");
 const transposeSlider = document.getElementById("transpose-slider");
@@ -134,7 +158,9 @@ const speedVal = document.getElementById("speed-val");
 const editor = document.getElementById("abc-editor");
 const gutter = document.getElementById("line-gutter");
 const compileMetrics = document.getElementById("compile-metrics");
+const warningBanner = document.getElementById("warning-banner");
 const errorBanner = document.getElementById("error-banner");
+const lyricBar = document.getElementById("lyric-bar");
 const scoreTitle = document.getElementById("score-title");
 const scoreMeta = document.getElementById("score-meta");
 const midiBytesInfo = document.getElementById("midi-bytes-info");
@@ -179,6 +205,8 @@ function compileCurrentAbc(preservePosition = true) {
     wasmExports.abc_push_input_byte(srcBytes[i]);
   }
 
+  const flagsMask =
+    (stressToggle.checked ? 1 : 0) | (permissiveToggle.checked ? 2 : 0);
   const rc = wasmExports.abc_compile(
     selectedTuneIndex,
     parseInt(defaultProgEl.value, 10),
@@ -187,7 +215,7 @@ function compileCurrentAbc(preservePosition = true) {
     parseInt(gateSlider.value, 10),
     parseInt(transposeSlider.value, 10),
     gchordToggle.checked ? 1 : 0,
-    stressToggle.checked ? 1 : 0,
+    flagsMask,
   );
   const elapsedMs = (performance.now() - t0).toFixed(2);
 
@@ -219,6 +247,15 @@ function compileCurrentAbc(preservePosition = true) {
   const compText = currentScore.composer ? `${currentScore.composer} · ` : "";
   scoreMeta.textContent = `${compText}M:${currentScore.meter} · L:${currentScore.unit_length} · ${currentScore.bpm} BPM`;
   midiBytesInfo.textContent = `SMF Format 1 · ${currentMidiBytes.length} bytes · ${currentScore.ticks_per_quarter} PPQ`;
+
+  if (Array.isArray(currentScore.warnings) && currentScore.warnings.length > 0) {
+    warningBanner.textContent = currentScore.warnings.join(" | ");
+    warningBanner.classList.remove("hidden");
+  } else {
+    warningBanner.classList.add("hidden");
+  }
+
+  renderLyricsBar();
 
   // Update multi-tune selector if input contains > 1 tune
   if (Array.isArray(currentScore.tunes) && currentScore.tunes.length > 1) {
@@ -269,7 +306,8 @@ function renderTrackMixer() {
     nm.textContent = trk.name;
     const sub = document.createElement("div");
     sub.className = "track-sub";
-    sub.textContent = `${gmProgramName(trk.program)} · Ch ${trk.channel + 1} · ${trk.note_count} notes`;
+    const instLabel = trk.is_percussion ? "Percussion Drum Kit" : gmProgramName(trk.program);
+    sub.textContent = `${instLabel} · Ch ${trk.channel + 1} · ${trk.note_count} notes`;
     info.append(nm, sub);
 
     const btns = document.createElement("div");
@@ -438,6 +476,7 @@ function drawPianoRoll() {
   for (let p = minP; p <= maxP; p++) {
     if (p % 12 === 0) {
       const y = h - (p - minP + 0.5) * rowH;
+      if (y < 7 || y > h - 7) continue;
       const oct = Math.floor(p / 12) - 1;
       ctx2d.fillStyle = "#94a3b8";
       ctx2d.fillText(`C${oct}`, rulerW - 6, y);
@@ -467,6 +506,48 @@ function updatePlayButtonUI() {
   }
 }
 
+let lyricSpans = [];
+let lastActiveLyricIdx = -1;
+
+function renderLyricsBar() {
+  lyricBar.innerHTML = "";
+  lyricSpans = [];
+  lastActiveLyricIdx = -1;
+  if (!currentScore || !Array.isArray(currentScore.lyrics) || currentScore.lyrics.length === 0) {
+    lyricBar.classList.add("hidden");
+    return;
+  }
+  lyricBar.classList.remove("hidden");
+  for (const item of currentScore.lyrics) {
+    const sp = document.createElement("span");
+    sp.className = "lyric-syl";
+    sp.textContent = item.text;
+    lyricBar.appendChild(sp);
+    lyricSpans.push({ tick: item.tick, el: sp });
+  }
+}
+
+function updateActiveLyric(curTick) {
+  if (lyricSpans.length === 0) return;
+  let activeIdx = -1;
+  for (let i = 0; i < lyricSpans.length; i++) {
+    if (lyricSpans[i].tick <= curTick + 8) {
+      activeIdx = i;
+    } else {
+      break;
+    }
+  }
+  for (let i = 0; i < lyricSpans.length; i++) {
+    const el = lyricSpans[i].el;
+    el.classList.toggle("active", i === activeIdx && synth.isPlaying);
+    el.classList.toggle("sung", i < activeIdx);
+  }
+  if (synth.isPlaying && activeIdx >= 0 && activeIdx !== lastActiveLyricIdx) {
+    lastActiveLyricIdx = activeIdx;
+    lyricSpans[activeIdx].el.scrollIntoView({ block: "nearest" });
+  }
+}
+
 function animationLoop() {
   if (currentScore && synth.timeline) {
     const curSec = synth.getCurrentScoreSec();
@@ -475,6 +556,7 @@ function animationLoop() {
     if (totSec > 0) {
       seekSlider.value = String(Math.round((curSec / totSec) * 1000));
     }
+    updateActiveLyric(synth.getCurrentTick());
     if (synth.isPlaying) {
       const lvl = Math.round(synth.getOutputLevel() * 100);
       vuBar.style.width = `${lvl}%`;
@@ -528,7 +610,7 @@ tuneSelect.addEventListener("change", () => {
   compileCurrentAbc(false);
 });
 
-for (const el of [defaultProgEl, gchordProgEl, gchordToggle, stressToggle]) {
+for (const el of [defaultProgEl, gchordProgEl, gchordToggle, stressToggle, permissiveToggle]) {
   el.addEventListener("change", () => compileCurrentAbc(true));
 }
 

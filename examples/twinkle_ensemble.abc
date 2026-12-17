@@ -1,0 +1,23 @@
+X:1
+T:Twinkle Ensemble (w: Lyrics + & Overlay + P:ABA + Drums + Pedal)
+C:Traditional / MoonBit v1.0 Showcase
+P:ABA
+M:4/4
+L:1/4
+Q:1/4=112
+%%MIDI chordprog 24
+V:1 name="Piano & Vocal (& Overlay)" program=0 velocity=86
+V:drums name="Drum Kit" clef=perc velocity=76
+K:C
+P:A
+V:1
+!ped! "C" C C G G & E,2 C2 |!*! "F" A A "C" G2 & F,2 E,2 |!<(! "F" F F "C" E E!<)! | "G7" D D "C" C2 |]
+w: Twin-kle twin-kle lit-tle star, how I won-der what you are!
+V:drums
+F ^g c ^g | F ^g c ^g | F ^g c ^g | F c [F^a]2 |]
+P:B
+V:1
+!mf! "C" G G "F" F F | "C" E E "G7" D2 |!>(! "C" G G "F" F F!>)! | "C" E E "G7" D2 ||
+w: Up a-bove the world so high, like a dia-mond in the sky,
+V:drums
+F ^g c ^g | F ^g c ^g | F ^g c ^g | F c ^a2 ||

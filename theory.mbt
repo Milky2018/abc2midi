@@ -77,26 +77,60 @@ pub fn DiatonicStep::from_abc_char(ch : Char) -> (DiatonicStep, Int32)? {
 }
 
 ///|
-/// Accidental prefix in ABC notation (`__`, `_`, `=`, `^`, `^^`).
+/// Accidental prefix in ABC notation (`__`, `_`, `=`, `^`, `^^`, plus microtones `^/`, `_/`, `^3/2`, `_3/2`).
+/// `quarters` stores the pitch offset in quarter-tones (`-4..+4`, where `2` = +1 semitone = 100 cents,
+/// `1` = +50 cents quarter-tone sharp).
 #derive(Debug, Eq, ToJson)
 pub(all) enum Accidental {
   DoubleFlat
+  ThreeQuarterFlat
   Flat
+  QuarterFlat
   Natural
+  QuarterSharp
   Sharp
+  ThreeQuarterSharp
   DoubleSharp
 }
 
 ///|
-/// Semitone shift associated with an accidental.
+/// Nearest integer semitone shift associated with an accidental (excluding fractional quarter-tone bend).
 pub fn Accidental::semitones(self : Accidental) -> Int32 {
   match self {
     DoubleFlat => -2
+    ThreeQuarterFlat => -1
     Flat => -1
+    QuarterFlat => 0
     Natural => 0
+    QuarterSharp => 0
     Sharp => 1
+    ThreeQuarterSharp => 1
     DoubleSharp => 2
   }
+}
+
+///|
+/// Exact quarter-tone shift (`-4..+4`, where `1` = 50 cents).
+pub fn Accidental::quarter_tones(self : Accidental) -> Int32 {
+  match self {
+    DoubleFlat => -4
+    ThreeQuarterFlat => -3
+    Flat => -2
+    QuarterFlat => -1
+    Natural => 0
+    QuarterSharp => 1
+    Sharp => 2
+    ThreeQuarterSharp => 3
+    DoubleSharp => 4
+  }
+}
+
+///|
+/// Fractional pitch-bend offset in MIDI 14-bit pitch-bend units around `8192`
+/// assuming standard GM `±2` semitones (`4096` units per semitone, `2048` per quarter-tone).
+pub fn Accidental::pitch_bend_value(self : Accidental) -> Int32 {
+  let rem_quarters = self.quarter_tones() - self.semitones() * 2
+  (8192 + rem_quarters * 2048).clamp(min=0, max=16383)
 }
 
 ///|
@@ -319,6 +353,46 @@ pub fn Tempo::microseconds_per_quarter(self : Tempo) -> Int32 {
     0xFF_FFFF
   } else {
     us.to_int()
+  }
+}
+
+///|
+/// Map a written ABC pitch `(step, octave, accidental)` on a `clef=perc` percussion staff
+/// to a General MIDI Channel 10 drum note number (`35..81`), honoring optional `drummap` overrides.
+pub fn default_percussion_midi_pitch(
+  step : DiatonicStep,
+  octave : Int32,
+  accidental : Accidental?,
+) -> Int32 {
+  let is_sharp = match accidental {
+    Some(Sharp | DoubleSharp | QuarterSharp | ThreeQuarterSharp) => true
+    _ => false
+  }
+  match (step, octave, is_sharp) {
+    // Low bass drums
+    (C, 3, _) | (D, 3, _) | (E, 3, _) => 35 // Acoustic Bass Drum
+    (F, 4, _) | (C, 4, _) | (F, 3, _) => 36 // Bass Drum 1
+    // Side stick & Snare
+    (C, 5, true) => 37 // Side Stick
+    (C, 5, false) | (E, 4, _) => 38 // Acoustic Snare
+    (D, 4, true) => 39 // Hand Clap
+    (E, 5, false) => 40 // Electric Snare
+    // Toms
+    (G, 4, false) | (A, 3, _) => 41 // Low Floor Tom
+    (A, 4, false) => 45 // Low Tom
+    (B, 4, false) => 47 // Low-Mid Tom
+    (D, 5, false) => 48 // Hi-Mid Tom
+    (F, 5, false) => 50 // High Tom
+    // Hi-Hats
+    (G, 5, true) | (G, 4, true) => 42 // Closed Hi-Hat
+    (D, 4, false) => 44 // Pedal Hi-Hat
+    (A, 5, true) => 46 // Open Hi-Hat
+    // Cymbals & Auxiliary
+    (A, 5, false) | (C, 6, true) => 49 // Crash Cymbal 1
+    (F, 5, true) | (G, 5, false) => 51 // Ride Cymbal 1
+    (B, 5, true) => 53 // Ride Bell
+    (B, 5, false) => 56 // Cowbell
+    _ => compute_midi_pitch(step, octave, 0).clamp(min=35, max=81)
   }
 }
 

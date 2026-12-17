@@ -1,13 +1,15 @@
 ///|
-fn default_output_path(input_path : String, suffix~ : String = "") -> String {
-  let base = if input_path.has_suffix(".abc") {
-    input_path[:input_path.length() - 4].to_owned()
-  } else if input_path.has_suffix(".ABC") {
+fn default_output_path(
+  input_path : String,
+  ext~ : String = "mid",
+  suffix~ : String = "",
+) -> String {
+  let base = if input_path.has_suffix(".abc") || input_path.has_suffix(".ABC") {
     input_path[:input_path.length() - 4].to_owned()
   } else {
     input_path
   }
-  "\{base}\{suffix}.mid"
+  "\{base}\{suffix}.\{ext}"
 }
 
 ///|
@@ -44,8 +46,8 @@ fn format_duration(seconds : Double) -> String {
 async fn main {
   let cmd = @argparse.Command(
     "abc2midi",
-    version="0.2.0",
-    about="Compile ABC music notation (.abc) into playable Standard MIDI Files (.mid)",
+    version="1.0.0",
+    about="Compile ABC music notation (.abc) into playable Standard MIDI (.mid) and Stereo WAV (.wav) files",
     arg_required_else_help=true,
     flags=[
       FlagArg(
@@ -64,7 +66,17 @@ async fn main {
         "info",
         short='i',
         long="info",
-        about="Print detailed MIDI track, note, and tempo summary",
+        about="Print detailed MIDI track, note, lyric, and tempo summary",
+      ),
+      FlagArg(
+        "lint",
+        long="lint",
+        about="Check measure-duration alignment across all voices and print warnings",
+      ),
+      FlagArg(
+        "permissive",
+        long="permissive",
+        about="Recover from non-fatal unknown symbols in wild ABC files with warnings",
       ),
       FlagArg(
         "no-gchord",
@@ -83,6 +95,12 @@ async fn main {
         short='o',
         long="output",
         about="Output .mid file path (defaults to <input>.mid)",
+      ),
+      OptionArg(
+        "wav",
+        short='w',
+        long="wav",
+        about="Also synthesize a 44.1 kHz 16-bit Stereo .wav audio file at this path",
       ),
       OptionArg(
         "tune",
@@ -147,7 +165,8 @@ async fn main {
     }
   }
 
-  let tunes = @abc2midi.parse_abc_all(source) catch {
+  let strict = !matches.flags.get("permissive").unwrap_or(false)
+  let tunes = @abc2midi.parse_abc_all(source, strict~) catch {
     err => {
       println("\{err}")
       @env.exit(1)
@@ -179,12 +198,13 @@ async fn main {
   let gchord = !matches.flags.get("no-gchord").unwrap_or(false)
   let beat_stress = !matches.flags.get("no-stress").unwrap_or(false)
   let show_info = matches.flags.get("info").unwrap_or(false)
+  let run_lint = matches.flags.get("lint").unwrap_or(false)
   let compile_all = matches.flags.get("all").unwrap_or(false)
 
   if compile_all {
     for idx, tune in tunes {
       let suffix = if tunes.length() > 1 { "_\{idx + 1}" } else { "" }
-      let out_path = default_output_path(input_path, suffix~)
+      let out_path = default_output_path(input_path, ext="mid", suffix~)
       let midi = @abc2midi.compile_tune_to_midi(
         tune,
         ticks_per_quarter~,
@@ -225,13 +245,20 @@ async fn main {
     @env.exit(1)
   }
 
+  if run_lint || !strict {
+    let diags = if run_lint { @abc2midi.lint_tune(tune) } else { tune.warnings }
+    for w in diags {
+      println("  \{w}")
+    }
+  }
+
   let out_path = match matches.values.get("output") {
     Some(arr) =>
       match arr.get(0) {
         Some(p) => p
-        None => default_output_path(input_path)
+        None => default_output_path(input_path, ext="mid")
       }
-    None => default_output_path(input_path)
+    None => default_output_path(input_path, ext="mid")
   }
 
   let midi = @abc2midi.compile_tune_to_midi(
@@ -269,6 +296,20 @@ async fn main {
     "Compiled \"\{tune.title()}\" -> \{out_path} (\{bytes.length()} bytes, \{summary.note_on_count} notes, \{dur})",
   )
 
+  if matches.values.get("wav") is Some(wav_arr) &&
+    wav_arr.get(0) is Some(wav_path) {
+    let wav_bytes = midi.to_wav_bytes()
+    @fs.write_binary(wav_path, wav_bytes) catch {
+      err => {
+        println("Failed to write WAV '\{wav_path}': \{Repr(err)}")
+        @env.exit(1)
+      }
+    }
+    println(
+      "Synthesized Stereo WAV -> \{wav_path} (\{wav_bytes.length()} bytes, 44.1 kHz 16-bit PCM)",
+    )
+  }
+
   if show_info {
     println(
       "  Format: SMF Format \{summary.format}, \{summary.ticks_per_quarter} ticks/quarter",
@@ -276,12 +317,18 @@ async fn main {
     println(
       "  Tracks: \{summary.track_count} (1 conductor + \{midi.tracks.length() - 1} performance track(s))",
     )
+    if summary.lyrics.length() > 0 {
+      println("  Lyrics: \{summary.lyrics.length()} synced syllable(s)")
+    }
     for t_idx in 1..<midi.tracks.length() {
       let trk = midi.tracks[t_idx]
       let ch_disp = trk.channel.unwrap_or(0) + 1
-      let prog_disp = trk.program.unwrap_or(0)
+      let prog_label = match trk.program {
+        Some(p) => "GM program \{p}"
+        None => "Percussion Drum Kit"
+      }
       println(
-        "    Track \{t_idx} [\{trk.name}]: channel \{ch_disp}, GM program \{prog_disp}, \{trk.notes.length()} notes",
+        "    Track \{t_idx} [\{trk.name}]: channel \{ch_disp}, \{prog_label}, \{trk.notes.length()} notes",
       )
     }
   }

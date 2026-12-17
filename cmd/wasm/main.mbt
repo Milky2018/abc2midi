@@ -17,6 +17,47 @@ fn set_error(msg : String) -> Int32 {
 }
 
 ///|
+fn lookup_step_int(
+  pts : ArrayView[(Int32, Int32)],
+  tick : Int32,
+  fallback : Int32,
+) -> Int32 {
+  let mut v = fallback
+  for pt in pts {
+    if pt.0 <= tick {
+      v = pt.1
+    } else {
+      break
+    }
+  }
+  v
+}
+
+///|
+fn extend_pedal_tick(
+  pedals : ArrayView[(Int32, Bool)],
+  off_tick : Int32,
+  max_tick : Int32,
+) -> Int32 {
+  let mut down = false
+  let mut idx = 0
+  while idx < pedals.length() && pedals[idx].0 <= off_tick {
+    down = pedals[idx].1
+    idx += 1
+  }
+  if !down {
+    return off_tick
+  }
+  while idx < pedals.length() {
+    if !pedals[idx].1 {
+      return pedals[idx].0
+    }
+    idx += 1
+  }
+  max_tick
+}
+
+///|
 fn build_playback_json(
   tunes : Array[@abc2midi.AbcTune],
   selected_idx : Int32,
@@ -35,6 +76,12 @@ fn build_playback_json(
     tune_items.push(Json::object(item))
   }
 
+  let lint_warnings = @abc2midi.lint_tune(tune)
+  let warn_items : Array[Json] = []
+  for w in lint_warnings {
+    warn_items.push(Json::string("\{w}"))
+  }
+
   let tempos : Array[Json] = []
   for trk in midi.tracks {
     for ev in trk.events {
@@ -48,13 +95,39 @@ fn build_playback_json(
     }
   }
 
+  let all_lyrics : Array[Json] = []
   let perf_tracks : Array[Json] = []
   let mut total_notes = 0
   let mut min_pitch = 127
   let mut max_pitch = 0
+  let max_tick = midi.total_ticks()
 
   for t_idx in 1..<midi.tracks.length() {
     let trk = midi.tracks[t_idx]
+    for lyr in trk.lyrics {
+      let l_obj : Map[String, Json] = Map::from_array([
+        ("tick", Json::number(lyr.tick.to_double())),
+        ("text", Json::string(lyr.text)),
+      ])
+      all_lyrics.push(Json::object(l_obj))
+    }
+
+    let bends : Array[(Int32, Int32)] = []
+    let cc11s : Array[(Int32, Int32)] = []
+    let pedals : Array[(Int32, Bool)] = []
+    for ev in trk.events {
+      match ev.kind {
+        PitchBend(value~, ..) => bends.push((ev.tick, value))
+        ControlChange(controller=11, value~, ..) => cc11s.push((ev.tick, value))
+        ControlChange(controller=64, value~, ..) =>
+          pedals.push((ev.tick, value >= 64))
+        _ => ()
+      }
+    }
+    bends.sort_by((a, b) => a.0.compare(b.0))
+    cc11s.sort_by((a, b) => a.0.compare(b.0))
+    pedals.sort_by((a, b) => a.0.compare(b.0))
+
     let note_arr : Array[Json] = []
     for n in trk.notes {
       total_notes += 1
@@ -64,11 +137,22 @@ fn build_playback_json(
       if n.pitch > max_pitch {
         max_pitch = n.pitch
       }
+      let raw_off = n.start_tick + n.duration_ticks
+      let eff_off = if n.channel == 9 {
+        raw_off
+      } else {
+        extend_pedal_tick(pedals, raw_off, max_tick)
+      }
+      let bend = lookup_step_int(bends, n.start_tick, 8192)
+      let cc11 = lookup_step_int(cc11s, n.start_tick, 100)
+      let eff_vel = (n.velocity * cc11 / 100).clamp(min=1, max=127)
       let n_obj : Map[String, Json] = Map::from_array([
         ("start_tick", Json::number(n.start_tick.to_double())),
         ("duration_ticks", Json::number(n.duration_ticks.to_double())),
+        ("sound_ticks", Json::number((eff_off - n.start_tick).to_double())),
         ("pitch", Json::number(n.pitch.to_double())),
-        ("velocity", Json::number(n.velocity.to_double())),
+        ("bend", Json::number(bend.to_double())),
+        ("velocity", Json::number(eff_vel.to_double())),
         ("channel", Json::number(n.channel.to_double())),
       ])
       note_arr.push(Json::object(n_obj))
@@ -77,6 +161,10 @@ fn build_playback_json(
       ("name", Json::string(trk.name)),
       ("channel", Json::number(trk.channel.unwrap_or(0).to_double())),
       ("program", Json::number(trk.program.unwrap_or(0).to_double())),
+      (
+        "is_percussion",
+        Json::boolean(trk.channel == Some(9) || trk.program is None),
+      ),
       ("note_count", Json::number(trk.notes.length().to_double())),
       ("notes", Json::array(note_arr)),
     ])
@@ -101,6 +189,8 @@ fn build_playback_json(
     ("min_pitch", Json::number(min_pitch.to_double())),
     ("max_pitch", Json::number(max_pitch.to_double())),
     ("midi_byte_length", Json::number(output_midi.val.length().to_double())),
+    ("warnings", Json::array(warn_items)),
+    ("lyrics", Json::array(all_lyrics)),
     ("tunes", Json::array(tune_items)),
     ("tempos", Json::array(tempos)),
     ("tracks", Json::array(perf_tracks)),
@@ -109,7 +199,6 @@ fn build_playback_json(
 }
 
 ///|
-/// Clear the UTF-8 input buffer before streaming a new ABC score from JavaScript.
 #export_name("abc_reset_input")
 pub fn abc_reset_input() -> Unit {
   input_buf.reset()
@@ -117,7 +206,6 @@ pub fn abc_reset_input() -> Unit {
 }
 
 ///|
-/// Append one UTF-8 byte (`0..255`) to the ABC input buffer.
 #export_name("abc_push_input_byte")
 pub fn abc_push_input_byte(byte_val : Int32) -> Unit {
   input_buf.write_byte((byte_val & 0xFF).to_byte())
@@ -125,7 +213,7 @@ pub fn abc_push_input_byte(byte_val : Int32) -> Unit {
 
 ///|
 /// Compile the buffered ABC text into both SMF `.mid` bytes and playback JSON.
-/// Returns `0` on success, or `1` on error (read message via `abc_get_error_*`).
+/// `flags_mask`: bit 0 = `gchord`, bit 1 = `beat_stress`, bit 2 = `permissive` (`!strict`).
 #export_name("abc_compile")
 pub fn abc_compile(
   tune_index : Int32,
@@ -135,13 +223,15 @@ pub fn abc_compile(
   normal_gate_percent : Int32,
   global_transpose : Int32,
   gchord_on : Int32,
-  beat_stress_on : Int32,
+  flags_mask : Int32,
 ) -> Int32 {
   let raw_bytes = input_buf.to_bytes()
   let source = @utf8.decode(raw_bytes) catch {
     _ => return set_error("Input is not valid UTF-8 text")
   }
-  let tunes = @abc2midi.parse_abc_all(source) catch {
+  let beat_stress = (flags_mask & 1) != 0
+  let strict = (flags_mask & 2) == 0
+  let tunes = @abc2midi.parse_abc_all(source, strict~) catch {
     err => return set_error("\{err}")
   }
   if tunes.length() == 0 {
@@ -156,7 +246,7 @@ pub fn abc_compile(
     normal_gate_percent~,
     global_transpose~,
     gchord=gchord_on != 0,
-    beat_stress=beat_stress_on != 0,
+    beat_stress~,
   ) catch {
     err => return set_error("\{err}")
   }

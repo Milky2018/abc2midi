@@ -1,7 +1,8 @@
 ///|
 /// Compile an ABC notation string into an in-memory `MidiFile`.
 ///
-/// Use `tune_index` (`0`-based) to select a specific tune from a multi-tune `.abc` file.
+/// Use `tune_index` (`0`-based) to select a specific tune from a multi-tune `.abc` file,
+/// and set `strict=false` for permissive recovery on non-standard wild ABC scores.
 ///
 /// # Example
 /// ```mbt check
@@ -29,8 +30,9 @@ pub fn compile_abc_to_midi(
   gchord_program~ : Int32 = 0,
   beat_stress~ : Bool = true,
   normal_gate_percent~ : Int32 = 92,
+  strict~ : Bool = true,
 ) -> MidiFile raise AbcError {
-  let tunes = parse_abc_all(source)
+  let tunes = parse_abc_all(source, strict~)
   if tunes.length() == 0 {
     raise ParseError(line=1, message="No ABC tune found in input")
   }
@@ -75,6 +77,7 @@ pub fn compile_abc_to_midi_bytes(
   gchord_program~ : Int32 = 0,
   beat_stress~ : Bool = true,
   normal_gate_percent~ : Int32 = 92,
+  strict~ : Bool = true,
 ) -> Bytes raise AbcError {
   let midi = compile_abc_to_midi(
     source,
@@ -87,6 +90,37 @@ pub fn compile_abc_to_midi_bytes(
     gchord_program~,
     beat_stress~,
     normal_gate_percent~,
+    strict~,
   )
   midi.to_bytes()
+}
+
+///|
+/// Compile an ABC notation string directly into 16-bit Stereo Linear PCM `.wav` audio bytes.
+pub fn compile_abc_to_wav_bytes(
+  source : String,
+  tune_index~ : Int32 = 0,
+  sample_rate~ : Int32 = 44100,
+  default_program~ : Int32 = 0,
+  default_velocity~ : Int32 = 80,
+  global_transpose~ : Int32 = 0,
+  gchord~ : Bool = true,
+  gchord_program~ : Int32 = 0,
+  beat_stress~ : Bool = true,
+  normal_gate_percent~ : Int32 = 92,
+  strict~ : Bool = true,
+) -> Bytes raise AbcError {
+  let midi = compile_abc_to_midi(
+    source,
+    tune_index~,
+    default_program~,
+    default_velocity~,
+    global_transpose~,
+    gchord~,
+    gchord_program~,
+    beat_stress~,
+    normal_gate_percent~,
+    strict~,
+  )
+  midi.to_wav_bytes(sample_rate~)
 }
