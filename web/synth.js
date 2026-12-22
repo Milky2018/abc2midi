@@ -120,7 +120,7 @@ function createHallImpulseBuffer(audioCtx, durationSec, decay) {
   return buf;
 }
 
-function createSynthVoiceBus(audioCtx, hallImpulseBuf, destinationNode) {
+function createSynthBus(audioCtx, volumeValue = 1.0, withAnalyser = false) {
   const comp = audioCtx.createDynamicsCompressor();
   comp.threshold.value = -12;
   comp.knee.value = 14;
@@ -128,33 +128,32 @@ function createSynthVoiceBus(audioCtx, hallImpulseBuf, destinationNode) {
   comp.attack.value = 0.003;
   comp.release.value = 0.16;
 
+  // Keep a single static routing graph (critical for macOS Safari WebKit, which incurs
+  // buffer/partition latency spikes when ConvolverNodes are dynamically recreated).
   const voiceGate = audioCtx.createGain();
   voiceGate.gain.value = 1.0;
+
+  const masterGain = audioCtx.createGain();
+  masterGain.gain.value = volumeValue;
 
   const dryBus = audioCtx.createGain();
   dryBus.gain.value = 0.92;
 
   const reverbSend = audioCtx.createGain();
-  reverbSend.gain.value = 0.2;
+  reverbSend.gain.value = 0.18;
 
   const convolver = audioCtx.createConvolver();
-  convolver.buffer = hallImpulseBuf;
+  convolver.buffer = createHallImpulseBuffer(audioCtx, 0.85, 2.8);
+
+  const reverbReturn = audioCtx.createGain();
+  reverbReturn.gain.value = 1.0;
 
   dryBus.connect(comp);
   reverbSend.connect(convolver);
-  convolver.connect(comp);
+  convolver.connect(reverbReturn);
+  reverbReturn.connect(comp);
   comp.connect(voiceGate);
-  voiceGate.connect(destinationNode);
-
-  return { dryBus, reverbSend, convolver, comp, voiceGate };
-}
-
-function createSynthBus(audioCtx, volumeValue = 1.0, withAnalyser = false, cachedHallBuf = null) {
-  const hallImpulseBuf = cachedHallBuf || createHallImpulseBuffer(audioCtx, 1.3, 2.6);
-  const masterGain = audioCtx.createGain();
-  masterGain.gain.value = volumeValue;
-
-  const sub = createSynthVoiceBus(audioCtx, hallImpulseBuf, masterGain);
+  voiceGate.connect(masterGain);
 
   let analyser = null;
   if (withAnalyser) {
@@ -167,13 +166,11 @@ function createSynthBus(audioCtx, volumeValue = 1.0, withAnalyser = false, cache
   }
 
   return {
-    hallImpulseBuf,
     masterGain,
-    dryBus: sub.dryBus,
-    reverbSend: sub.reverbSend,
-    convolver: sub.convolver,
-    comp: sub.comp,
-    voiceGate: sub.voiceGate,
+    dryBus,
+    reverbSend,
+    reverbReturn,
+    voiceGate,
     analyser,
   };
 }
@@ -564,11 +561,10 @@ function encodeAudioBufferToWavBlob(audioBuffer) {
 export class WebMidiSynth {
   constructor() {
     this.ctx = null;
-    this.hallImpulseBuf = null;
+    this.silentBuf = null;
     this.masterGain = null;
     this.voiceGate = null;
-    this.convolver = null;
-    this.comp = null;
+    this.reverbReturn = null;
     this.dryBus = null;
     this.reverbSend = null;
     this.noiseBuf = null;
@@ -583,51 +579,48 @@ export class WebMidiSynth {
 
     this.volume = 1.0;
     this.isPlaying = false;
-    this._playGen = 0;
     this.speed = 1.0;
     this.playOffsetSec = 0;
     this.audioStartTime = 0;
+    this._mutedAtCtxTime = -10;
     this.noteCursor = 0;
     this.timerId = null;
     this.onEnded = null;
   }
 
-  // Pre-build AudioContext and impulse/noise buffers off the click critical path
-  warmup() {
-    if (this.ctx) return;
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return;
-    try {
-      this.ctx = new AudioCtx({ latencyHint: "interactive" });
-    } catch (_) {
-      this.ctx = new AudioCtx();
+  // Must be invoked synchronously inside a trusted `click` or `keydown` handler:
+  // Safari WebKit requires AudioContext creation/unlock + silent buffer kickstart
+  // in the synchronous gesture call stack (without `pointerdown` or `await resume()`).
+  _initAndUnlockSync() {
+    if (!this.ctx) {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return false;
+      try {
+        this.ctx = new AudioCtx({ latencyHint: "interactive" });
+      } catch (_) {
+        this.ctx = new AudioCtx();
+      }
+      const bus = createSynthBus(this.ctx, this.volume, true);
+      this.masterGain = bus.masterGain;
+      this.voiceGate = bus.voiceGate;
+      this.reverbReturn = bus.reverbReturn;
+      this.dryBus = bus.dryBus;
+      this.reverbSend = bus.reverbSend;
+      this.noiseBuf = createNoiseBuffer(this.ctx);
+      this.silentBuf = this.ctx.createBuffer(1, 1, this.ctx.sampleRate);
+      this.analyser = bus.analyser;
     }
-    const bus = createSynthBus(this.ctx, this.volume, true, null);
-    this.hallImpulseBuf = bus.hallImpulseBuf;
-    this.masterGain = bus.masterGain;
-    this.voiceGate = bus.voiceGate;
-    this.convolver = bus.convolver;
-    this.comp = bus.comp;
-    this.dryBus = bus.dryBus;
-    this.reverbSend = bus.reverbSend;
-    this.noiseBuf = createNoiseBuffer(this.ctx);
-    this.analyser = bus.analyser;
-  }
 
-  // Proactively unlock/resume audio context on user pointerdown before click fires
-  unlock() {
-    this.warmup();
-    if (this.ctx && this.ctx.state !== "running") {
+    if (this.ctx.state !== "running") {
+      try {
+        const kick = this.ctx.createBufferSource();
+        kick.buffer = this.silentBuf;
+        kick.connect(this.ctx.destination);
+        kick.start(0);
+      } catch (_) {}
       this.ctx.resume().catch(() => {});
     }
-  }
-
-  async ensureContext() {
-    this.warmup();
-    if (this.ctx && this.ctx.state !== "running") {
-      await this.ctx.resume();
-    }
-    return this.ctx ? this.ctx.state : "closed";
+    return true;
   }
 
   setVolume(vol) {
@@ -708,8 +701,9 @@ export class WebMidiSynth {
     if (this.isPlaying && this.ctx) {
       this.playOffsetSec = this.getCurrentScoreSec();
       this.speed = clamped;
-      this.silenceAllActiveNodes(true);
-      this.audioStartTime = this.ctx.currentTime + 0.006;
+      this.silenceAllActiveNodes();
+      this._reopenStaticVoiceGate();
+      this.audioStartTime = this.ctx.currentTime + 0.005;
       this.seekCursorTo(this.playOffsetSec);
       this.scheduleSustainingNotesAt(this.playOffsetSec);
       this.scheduleWindow();
@@ -720,11 +714,33 @@ export class WebMidiSynth {
 
   getCurrentScoreSec() {
     if (!this.timeline) return 0;
-    if (!this.isPlaying || !this.ctx || this.ctx.state !== "running") {
+    if (!this.isPlaying || !this.ctx) {
       return this.playOffsetSec;
     }
     const elapsedWall = Math.max(0, this.ctx.currentTime - this.audioStartTime);
     return Math.min(this.timeline.totalSec, this.playOffsetSec + elapsedWall * this.speed);
+  }
+
+  // Hardware-compensated playback position for UI playhead & lyrics so visual cursor
+  // aligns with what reaches speakers/Bluetooth headphones instead of leading by outputLatency.
+  getVisualScoreSec() {
+    if (!this.timeline) return 0;
+    if (!this.isPlaying || !this.ctx) {
+      return this.playOffsetSec;
+    }
+    let playoutCtxTime = this.ctx.currentTime;
+    if (typeof this.ctx.getOutputTimestamp === "function") {
+      const ts = this.ctx.getOutputTimestamp();
+      if (ts && typeof ts.contextTime === "number" && ts.contextTime > 0) {
+        playoutCtxTime = ts.contextTime;
+      } else if (typeof this.ctx.outputLatency === "number" && this.ctx.outputLatency > 0) {
+        playoutCtxTime = Math.max(0, this.ctx.currentTime - this.ctx.outputLatency);
+      }
+    } else if (typeof this.ctx.outputLatency === "number" && this.ctx.outputLatency > 0) {
+      playoutCtxTime = Math.max(0, this.ctx.currentTime - this.ctx.outputLatency);
+    }
+    const elapsedAudible = Math.max(0, playoutCtxTime - this.audioStartTime);
+    return Math.min(this.timeline.totalSec, this.playOffsetSec + elapsedAudible * this.speed);
   }
 
   getCurrentTick() {
@@ -732,13 +748,19 @@ export class WebMidiSynth {
     return this.timeline.secToTick(this.getCurrentScoreSec());
   }
 
+  getVisualTick() {
+    if (!this.timeline) return 0;
+    return this.timeline.secToTick(this.getVisualScoreSec());
+  }
+
   seekToSec(targetSec) {
     if (!this.timeline) return;
     const clamped = Math.max(0, Math.min(this.timeline.totalSec, targetSec));
     this.playOffsetSec = clamped;
     if (this.isPlaying && this.ctx) {
-      this.silenceAllActiveNodes(true);
-      this.audioStartTime = this.ctx.currentTime + 0.006;
+      this.silenceAllActiveNodes();
+      this._reopenStaticVoiceGate();
+      this.audioStartTime = this.ctx.currentTime + 0.005;
       this.seekCursorTo(clamped);
       this.scheduleSustainingNotesAt(clamped);
       this.scheduleWindow();
@@ -799,12 +821,37 @@ export class WebMidiSynth {
     }
   }
 
+  _reopenStaticVoiceGate() {
+    if (!this.ctx || !this.voiceGate) return;
+    const now = this.ctx.currentTime;
+    try {
+      this.voiceGate.gain.cancelScheduledValues(now);
+      this.voiceGate.gain.setValueAtTime(this.voiceGate.gain.value, now);
+      this.voiceGate.gain.linearRampToValueAtTime(1.0, now + 0.004);
+      if (this.reverbSend && this.reverbReturn) {
+        const tailWait = Math.max(0, 0.42 - Math.max(0, now - this._mutedAtCtxTime));
+        this.reverbSend.gain.cancelScheduledValues(now);
+        this.reverbSend.gain.setValueAtTime(0.18, now + tailWait * 0.5);
+        this.reverbReturn.gain.cancelScheduledValues(now);
+        if (tailWait > 0.01) {
+          this.reverbReturn.gain.setValueAtTime(0.0, now);
+          this.reverbReturn.gain.setValueAtTime(0.0, now + tailWait);
+          this.reverbReturn.gain.linearRampToValueAtTime(1.0, now + tailWait + 0.12);
+        } else {
+          this.reverbReturn.gain.setValueAtTime(this.reverbReturn.gain.value, now);
+          this.reverbReturn.gain.linearRampToValueAtTime(1.0, now + 0.02);
+        }
+      }
+    } catch (_) {}
+  }
+
   _startPlaybackSync() {
     if (!this.score || !this.timeline || !this.ctx) return;
     if (this.playOffsetSec >= this.timeline.totalSec - 0.02) {
       this.playOffsetSec = 0;
     }
-    this.audioStartTime = this.ctx.currentTime + 0.006;
+    this._reopenStaticVoiceGate();
+    this.audioStartTime = this.ctx.currentTime + 0.005;
     this.seekCursorTo(this.playOffsetSec);
     this.isPlaying = true;
     if (this.timerId) clearInterval(this.timerId);
@@ -813,36 +860,24 @@ export class WebMidiSynth {
     this.timerId = setInterval(() => this.scheduleWindow(), 20);
   }
 
-  async play() {
+  play() {
     if (!this.score || !this.timeline) return;
-    const gen = ++this._playGen;
-    this.warmup();
-    if (this.ctx && this.ctx.state === "running") {
-      this._startPlaybackSync();
-      return;
-    }
-    this.isPlaying = true;
-    await this.ensureContext();
-    if (gen !== this._playGen || !this.isPlaying) {
-      return;
-    }
+    if (!this._initAndUnlockSync()) return;
     this._startPlaybackSync();
   }
 
   pause() {
-    this._playGen++;
     if (!this.isPlaying) return;
-    this.playOffsetSec = this.getCurrentScoreSec();
+    this.playOffsetSec = this.getVisualScoreSec();
     this.isPlaying = false;
     if (this.timerId) {
       clearInterval(this.timerId);
       this.timerId = null;
     }
-    this.silenceAllActiveNodes(true);
+    this.silenceAllActiveNodes();
   }
 
   stop() {
-    this._playGen++;
     this.isPlaying = false;
     if (this.timerId) {
       clearInterval(this.timerId);
@@ -850,13 +885,32 @@ export class WebMidiSynth {
     }
     this.playOffsetSec = 0;
     this.noteCursor = 0;
-    this.silenceAllActiveNodes(true);
+    this.silenceAllActiveNodes();
   }
 
-  silenceAllActiveNodes(flushReverb = true) {
+  silenceAllActiveNodes() {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
     const fadeSec = 0.010;
+    this._mutedAtCtxTime = now;
+
+    // Immediately ramp static voiceGate & reverb buses to 0 in 10ms without reconstructing ConvolverNode
+    if (this.voiceGate) {
+      try {
+        this.voiceGate.gain.cancelScheduledValues(now);
+        this.voiceGate.gain.setValueAtTime(this.voiceGate.gain.value, now);
+        this.voiceGate.gain.linearRampToValueAtTime(0.0, now + fadeSec);
+      } catch (_) {}
+    }
+    if (this.reverbSend && this.reverbReturn) {
+      try {
+        this.reverbSend.gain.cancelScheduledValues(now);
+        this.reverbSend.gain.setValueAtTime(0.0, now);
+        this.reverbReturn.gain.cancelScheduledValues(now);
+        this.reverbReturn.gain.setValueAtTime(this.reverbReturn.gain.value, now);
+        this.reverbReturn.gain.linearRampToValueAtTime(0.0, now + fadeSec);
+      } catch (_) {}
+    }
 
     for (const item of this.activeNodes) {
       try {
@@ -870,38 +924,6 @@ export class WebMidiSynth {
       } catch (_) {}
     }
     this.activeNodes.clear();
-
-    // Fade out and swap the wet/dry sub-bus so the 1.3s ConvolverNode reverb tail
-    // and DynamicsCompressor release stop cleanly in 10ms instead of ringing for ~1s.
-    if (flushReverb && this.voiceGate && this.masterGain && this.hallImpulseBuf) {
-      const oldGate = this.voiceGate;
-      const oldDry = this.dryBus;
-      const oldRev = this.reverbSend;
-      const oldConv = this.convolver;
-      const oldComp = this.comp;
-      try {
-        oldGate.gain.cancelScheduledValues(now);
-        oldGate.gain.setValueAtTime(oldGate.gain.value, now);
-        oldGate.gain.linearRampToValueAtTime(0.0, now + fadeSec);
-      } catch (_) {}
-
-      const fresh = createSynthVoiceBus(this.ctx, this.hallImpulseBuf, this.masterGain);
-      this.dryBus = fresh.dryBus;
-      this.reverbSend = fresh.reverbSend;
-      this.convolver = fresh.convolver;
-      this.comp = fresh.comp;
-      this.voiceGate = fresh.voiceGate;
-
-      setTimeout(() => {
-        try {
-          oldDry.disconnect();
-          oldRev.disconnect();
-          oldConv.disconnect();
-          oldComp.disconnect();
-          oldGate.disconnect();
-        } catch (_) {}
-      }, 35);
-    }
   }
 
   scheduleWindow() {

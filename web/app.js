@@ -1,4 +1,4 @@
-import { WebMidiSynth, gmProgramName } from "./synth.js";
+import { WebMidiSynth, gmProgramName } from "./synth.js?v=0.1.1";
 
 const PRESETS = {
   greensleeves: `X:1
@@ -359,7 +359,7 @@ function getViewportTicks(w, rulerWidth) {
   const tpq = currentScore ? currentScore.ticks_per_quarter : 480;
   // Show up to ~16 quarter beats per view on longer pieces, scrolling smoothly with playhead
   const visibleWindow = Math.min(totalTicks, tpq * 24);
-  const curTick = synth.getCurrentTick();
+  const curTick = synth.getVisualTick();
   let startTick = 0;
   if (totalTicks > visibleWindow) {
     startTick = Math.max(
@@ -385,7 +385,7 @@ function drawPianoRoll() {
 
   const { startTick, visibleWindow, plotW } = getViewportTicks(w, rulerW);
   const endTick = startTick + visibleWindow;
-  const curTick = synth.getCurrentTick();
+  const curTick = synth.getVisualTick();
 
   // Horizontal pitch lanes & C octave guides
   for (let p = minP; p <= maxP; p++) {
@@ -550,13 +550,13 @@ function updateActiveLyric(curTick) {
 
 function animationLoop() {
   if (currentScore && synth.timeline) {
-    const curSec = synth.getCurrentScoreSec();
+    const curSec = synth.getVisualScoreSec();
     const totSec = synth.timeline.totalSec;
     currentTimeEl.textContent = formatTime(curSec);
     if (totSec > 0) {
       seekSlider.value = String(Math.round((curSec / totSec) * 1000));
     }
-    updateActiveLyric(synth.getCurrentTick());
+    updateActiveLyric(synth.getVisualTick());
     if (synth.isPlaying) {
       const lvl = Math.round(synth.getOutputLevel() * 100);
       vuBar.style.width = `${lvl}%`;
@@ -579,18 +579,15 @@ editor.addEventListener("input", () => {
   compileTimer = setTimeout(() => compileCurrentAbc(true), 70);
 });
 
-editor.addEventListener("keydown", async (e) => {
+editor.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
     e.preventDefault();
     if (synth.isPlaying) {
       synth.pause();
-      updatePlayButtonUI();
     } else {
-      const p = synth.play();
-      updatePlayButtonUI();
-      await p;
-      updatePlayButtonUI();
+      synth.play();
     }
+    updatePlayButtonUI();
     drawPianoRoll();
   }
 });
@@ -640,26 +637,16 @@ volumeSlider.addEventListener("input", () => {
 });
 synth.setVolume(parseInt(volumeSlider.value, 10) / 100);
 
-// Pre-unlock audio context on pointerdown (~50-80ms before click fires)
-playBtn.addEventListener("pointerdown", () => {
-  if (!synth.isPlaying) {
-    synth.unlock();
-  }
-});
-
-playBtn.addEventListener("click", async () => {
+// Trigger AudioContext unlock & note scheduling synchronously inside `click`
+// (Safari WebKit penalizes/defers `pointerdown` and async `await ctx.resume()` by ~1s)
+playBtn.addEventListener("click", () => {
   if (synth.isPlaying) {
     synth.pause();
-    updatePlayButtonUI();
-    drawPianoRoll();
   } else {
-    const p = synth.play();
-    updatePlayButtonUI();
-    drawPianoRoll();
-    await p;
-    updatePlayButtonUI();
-    drawPianoRoll();
+    synth.play();
   }
+  updatePlayButtonUI();
+  drawPianoRoll();
 });
 
 stopBtn.addEventListener("click", () => {
@@ -743,7 +730,7 @@ async function bootWasmGc() {
   updateLineNumbers();
 
   try {
-    const resp = await fetch("./abc2midi.wasm");
+    const resp = await fetch("./abc2midi.wasm?v=0.1.1");
     if (!resp.ok) {
       throw new Error(`HTTP ${resp.status} loading abc2midi.wasm`);
     }
@@ -757,7 +744,6 @@ async function bootWasmGc() {
     wasmStatusText.textContent = `wasm-gc · ${kb} KB`;
 
     compileCurrentAbc(false);
-    setTimeout(() => synth.warmup(), 0);
     requestAnimationFrame(animationLoop);
   } catch (err) {
     wasmBadge.classList.remove("loading");
