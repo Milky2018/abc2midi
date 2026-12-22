@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>abc2midi Studio — MoonBit Wasm-GC ABC Player</title>
-  <link rel="stylesheet" href="./styles.css?v=0.1.1" />
+  <link rel="stylesheet" href="./styles.css?v=0.1.2" />
 </head>
 <body>
   <div class="app-shell">
@@ -24,7 +24,7 @@
         </div>
 
         <label class="field-inline">
-          <span>示例曲目</span>
+          <span>Preset</span>
           <select id="preset-select" aria-label="Preset ABC score">
             <option value="greensleeves">Greensleeves (Flute + GChord Guitar + Trills)</option>
             <option value="full_band">Twinkle Band v1.0 (w: Lyrics + &amp; Overlay + P:ABA + Drums)</option>
@@ -36,16 +36,16 @@
         </label>
 
         <label id="tune-select-wrap" class="field-inline hidden">
-          <span>曲集分曲</span>
+          <span>Tune</span>
           <select id="tune-select" aria-label="Select tune in multi-tune ABC"></select>
         </label>
 
         <button id="download-wav-btn" class="btn btn-primary" type="button" disabled title="Render 44.1kHz Stereo WAV audio (opens directly in macOS QuickTime & Finder)">
-          🔊 导出 .wav
+          🔊 Export .wav
         </button>
 
         <button id="download-btn" class="btn btn-secondary" type="button" disabled title="Download Standard MIDI File for GarageBand / Logic / MuseScore">
-          ⬇ 下载 .mid
+          ⬇ Download .mid
         </button>
       </div>
     </header>
@@ -53,10 +53,10 @@
     <section class="transport-bar" aria-label="Playback and compiler controls">
       <div class="transport-left">
         <button id="play-btn" class="btn btn-primary" type="button" disabled>
-          ▶ 播放
+          ▶ Play
         </button>
         <button id="stop-btn" class="btn btn-ghost" type="button" disabled>
-          ⏹ 停止
+          ⏹ Stop
         </button>
         <div class="vu-wrap" title="Real-time Web Audio output level">
           <div id="vu-bar" class="vu-bar"></div>
@@ -76,14 +76,14 @@
           aria-label="Playback position"
         />
         <label class="ctrl-item" title="Master synthesizer output volume">
-          <span>音量</span>
+          <span>Volume</span>
           <input id="volume-slider" type="range" min="0" max="180" value="115" />
         </label>
       </div>
 
       <div class="transport-right">
         <label class="ctrl-item" title="Default GM instrument when a voice does not specify program=">
-          <span>默认音色</span>
+          <span>Instrument</span>
           <select id="default-prog">
             <option value="0">Piano (0)</option>
             <option value="6">Harpsichord (6)</option>
@@ -100,7 +100,7 @@
         </label>
 
         <label class="ctrl-item" title="General MIDI instrument for automatic GChord accompaniment">
-          <span>伴奏音色</span>
+          <span>GChord Inst</span>
           <select id="gchord-prog">
             <option value="24" selected>Nylon Guitar (24)</option>
             <option value="0">Grand Piano (0)</option>
@@ -112,17 +112,17 @@
 
         <label class="ctrl-toggle" title="Enable automatic guitar chord accompaniment track">
           <input id="gchord-toggle" type="checkbox" checked />
-          <span>GChord 伴奏</span>
+          <span>GChord</span>
         </label>
 
         <label class="ctrl-toggle" title="Enable metrical strong/weak beat velocity stress">
           <input id="stress-toggle" type="checkbox" checked />
-          <span>强弱拍律动</span>
+          <span>Beat Stress</span>
         </label>
 
         <label class="ctrl-toggle" title="Permissive recovery mode for non-standard wild ABC notation">
           <input id="permissive-toggle" type="checkbox" />
-          <span>容错模式</span>
+          <span>Permissive</span>
         </label>
 
         <label class="ctrl-item" title="Normal detached note gate (slurs remain 100%, staccato 50%)">
@@ -131,12 +131,12 @@
         </label>
 
         <label class="ctrl-item" title="Global transposition in semitones">
-          <span>移调 <strong id="transpose-val">0</strong></span>
+          <span>Transpose <strong id="transpose-val">0</strong></span>
           <input id="transpose-slider" type="range" min="-12" max="12" value="0" />
         </label>
 
         <label class="ctrl-item" title="Playback speed multiplier">
-          <span>倍速 <strong id="speed-val">1.0×</strong></span>
+          <span>Speed <strong id="speed-val">1.0×</strong></span>
           <input id="speed-slider" type="range" min="50" max="150" step="5" value="100" />
         </label>
       </div>
@@ -146,8 +146,8 @@
       <section class="pane editor-pane">
         <div class="pane-header">
           <div class="pane-title">
-            <span>ABC 乐谱源码</span>
-            <span class="hint">实时通过 Wasm-GC 编译 · <code>⌘/Ctrl + Enter</code> 播放</span>
+            <span>ABC Notation Source</span>
+            <span class="hint">Live Wasm-GC Compiler · <code>⌘/Ctrl + Enter</code> to Play</span>
           </div>
           <div id="compile-metrics" class="metrics-pill">—</div>
         </div>
@@ -174,7 +174,7 @@
             <span id="score-title">Loading…</span>
             <span id="score-meta" class="hint"></span>
           </div>
-          <div class="legend-hint">点击卷帘窗任意位置可跳转进度 · 亮度代表力度 (Velocity)</div>
+          <div class="legend-hint">Click anywhere on Piano Roll to seek · Brightness reflects Velocity</div>
         </div>
 
         <div id="lyric-bar" class="lyric-bar hidden" aria-live="polite"></div>
@@ -185,7 +185,7 @@
 
         <div class="mixer-panel">
           <div class="mixer-header">
-            <span>声部与自动伴奏音轨 (Tracks)</span>
+            <span>Voices &amp; Accompaniment Tracks</span>
             <span id="midi-bytes-info" class="hint"></span>
           </div>
           <div id="track-list" class="track-list"></div>
@@ -194,6 +194,6 @@
     </main>
   </div>
 
-  <script type="module" src="./app.js?v=0.1.1"></script>
+  <script type="module" src="./app.js?v=0.1.2"></script>
 </body>
 </html>

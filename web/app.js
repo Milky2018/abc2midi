@@ -1,4 +1,4 @@
-import { WebMidiSynth, gmProgramName } from "./synth.js?v=0.1.1";
+import { WebMidiSynth, gmProgramName } from "./synth.js?v=0.1.2";
 
 const PRESETS = {
   greensleeves: `X:1
@@ -498,10 +498,10 @@ function drawPianoRoll() {
 
 function updatePlayButtonUI() {
   if (synth.isPlaying) {
-    playBtn.textContent = "⏸ 暂停";
+    playBtn.textContent = "⏸ Pause";
     playBtn.classList.add("playing");
   } else {
-    playBtn.textContent = "▶ 播放";
+    playBtn.textContent = "▶ Play";
     playBtn.classList.remove("playing");
   }
 }
@@ -706,7 +706,7 @@ downloadWavBtn.addEventListener("click", async () => {
   if (!currentScore) return;
   const origLabel = downloadWavBtn.textContent;
   downloadWavBtn.disabled = true;
-  downloadWavBtn.textContent = "⏳ 渲染中…";
+  downloadWavBtn.textContent = "⏳ Rendering…";
   try {
     const wavBlob = await synth.renderToWavBlob();
     if (wavBlob) {
@@ -730,7 +730,7 @@ async function bootWasmGc() {
   updateLineNumbers();
 
   try {
-    const resp = await fetch("./abc2midi.wasm?v=0.1.1");
+    const resp = await fetch("./abc2midi.wasm?v=0.1.2");
     if (!resp.ok) {
       throw new Error(`HTTP ${resp.status} loading abc2midi.wasm`);
     }
