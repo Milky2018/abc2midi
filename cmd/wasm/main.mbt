@@ -1,5 +1,5 @@
 ///|
-let input_buf : @buffer.Buffer = Buffer(capacity=4096)
+let input_sb : StringBuilder = StringBuilder()
 
 ///|
 let output_midi : Ref[Bytes] = Ref(b"")
@@ -14,6 +14,58 @@ let output_error : Ref[Bytes] = Ref(b"")
 fn set_error(msg : String) -> Int32 {
   output_error.val = @utf8.encode(msg)
   1
+}
+
+///|
+fn hex_digit(n : Int32) -> Char {
+  let d = n & 0xF
+  if d < 10 {
+    (48 + d).unsafe_to_char()
+  } else {
+    (87 + d).unsafe_to_char()
+  }
+}
+
+///|
+fn write_json_str(sb : StringBuilder, s : String) -> Unit {
+  sb.write_char('"')
+  for ch in s {
+    match ch {
+      '"' => sb.write_string("\\\"")
+      '\\' => sb.write_string("\\\\")
+      '\n' => sb.write_string("\\n")
+      '\r' => sb.write_string("\\r")
+      '\t' => sb.write_string("\\t")
+      _ => {
+        let code = ch.to_int()
+        if code < 0x20 {
+          sb.write_string("\\u00")
+          sb.write_char(hex_digit(code >> 4))
+          sb.write_char(hex_digit(code))
+        } else {
+          sb.write_char(ch)
+        }
+      }
+    }
+  }
+  sb.write_char('"')
+}
+
+///|
+fn write_int(sb : StringBuilder, v : Int32) -> Unit {
+  sb.write_string("\{v}")
+}
+
+///|
+fn write_millis_as_sec(sb : StringBuilder, total_ms : Int32) -> Unit {
+  let ms = if total_ms < 0 { 0 } else { total_ms }
+  let whole = ms / 1000
+  let frac = ms % 1000
+  write_int(sb, whole)
+  sb.write_char('.')
+  sb.write_char((48 + frac / 100).unsafe_to_char())
+  sb.write_char((48 + frac / 10 % 10).unsafe_to_char())
+  sb.write_char((48 + frac % 10).unsafe_to_char())
 }
 
 ///|
@@ -58,77 +110,54 @@ fn extend_pedal_tick(
 }
 
 ///|
-fn build_playback_json(
+fn build_playback_json_string(
   tunes : Array[@abc2midi.AbcTune],
   selected_idx : Int32,
   midi : @abc2midi.MidiFile,
-) -> Json {
+) -> String {
   let tune = tunes[selected_idx]
-  let tune_items : Array[Json] = []
-  for idx, t in tunes {
-    let item : Map[String, Json] = Map::from_array([
-      ("index", Json::number(idx.to_double())),
-      ("reference", Json::number(t.reference.to_double())),
-      ("title", Json::string(t.title())),
-      ("meter", Json::string("\{t.meter.num}/\{t.meter.den}")),
-      ("voices", Json::number(t.voices.length().to_double())),
-    ])
-    tune_items.push(Json::object(item))
-  }
-
   let lint_warnings = @abc2midi.lint_tune(tune)
-  let warn_items : Array[Json] = []
-  for w in lint_warnings {
-    warn_items.push(Json::string("\{w}"))
-  }
+  let max_tick = midi.total_ticks()
 
-  let tempos : Array[Json] = []
-  for trk in midi.tracks {
-    for ev in trk.events {
-      if ev.kind is Tempo(us) {
-        let obj : Map[String, Json] = Map::from_array([
-          ("tick", Json::number(ev.tick.to_double())),
-          ("us_per_quarter", Json::number(us.to_double())),
-        ])
-        tempos.push(Json::object(obj))
-      }
-    }
-  }
+  let lyrics_sb = StringBuilder()
+  lyrics_sb.write_char('[')
+  let mut first_lyric = true
 
-  let all_lyrics : Array[Json] = []
-  let perf_tracks : Array[Json] = []
+  let tracks_sb = StringBuilder()
+  tracks_sb.write_char('[')
+  let mut first_track = true
+
   let mut total_notes = 0
   let mut min_pitch = 127
   let mut max_pitch = 0
-  let max_tick = midi.total_ticks()
 
   for t_idx in 1..<midi.tracks.length() {
     let trk = midi.tracks[t_idx]
     for lyr in trk.lyrics {
-      let l_obj : Map[String, Json] = Map::from_array([
-        ("tick", Json::number(lyr.tick.to_double())),
-        ("text", Json::string(lyr.text)),
-      ])
-      all_lyrics.push(Json::object(l_obj))
+      if !first_lyric {
+        lyrics_sb.write_char(',')
+      }
+      first_lyric = false
+      lyrics_sb.write_string("{\"tick\":")
+      write_int(lyrics_sb, lyr.tick)
+      lyrics_sb.write_string(",\"text\":")
+      write_json_str(lyrics_sb, lyr.text)
+      lyrics_sb.write_char('}')
     }
 
-    let bends_by_ch : Map[Int32, Array[(Int32, Int32)]] = Map([])
+    let bends_by_ch : FixedArray[Array[(Int32, Int32)]] = FixedArray::makei(
+      16,
+      _ => [],
+    )
     let cc7s : Array[(Int32, Int32)] = []
     let cc11s : Array[(Int32, Int32)] = []
     let pedals : Array[(Int32, Bool)] = []
     for ev in trk.events {
       match ev.kind {
-        PitchBend(channel~, value~) => {
-          let arr = match bends_by_ch.get(channel) {
-            Some(existing) => existing
-            None => {
-              let fresh : Array[(Int32, Int32)] = []
-              bends_by_ch[channel] = fresh
-              fresh
-            }
+        PitchBend(channel~, value~) =>
+          if channel >= 0 && channel < 16 {
+            bends_by_ch[channel].push((ev.tick, value))
           }
-          arr.push((ev.tick, value))
-        }
         ControlChange(controller=7, value~, ..) => cc7s.push((ev.tick, value))
         ControlChange(controller=11, value~, ..) => cc11s.push((ev.tick, value))
         ControlChange(controller=64, value~, ..) =>
@@ -136,13 +165,36 @@ fn build_playback_json(
         _ => ()
       }
     }
-    bends_by_ch.each((_, arr) => arr.sort_by((a, b) => a.0.compare(b.0)))
+    for ch in 0..<16 {
+      if bends_by_ch[ch].length() > 1 {
+        bends_by_ch[ch].sort_by((a, b) => a.0.compare(b.0))
+      }
+    }
     cc7s.sort_by((a, b) => a.0.compare(b.0))
     cc11s.sort_by((a, b) => a.0.compare(b.0))
     pedals.sort_by((a, b) => a.0.compare(b.0))
 
-    let note_arr : Array[Json] = []
-    for n in trk.notes {
+    if !first_track {
+      tracks_sb.write_char(',')
+    }
+    first_track = false
+    let is_perc = trk.channel == Some(9) || trk.program is None
+    tracks_sb.write_string("{\"name\":")
+    write_json_str(tracks_sb, trk.name)
+    tracks_sb.write_string(",\"channel\":")
+    write_int(tracks_sb, trk.channel.unwrap_or(0))
+    tracks_sb.write_string(",\"program\":")
+    write_int(tracks_sb, trk.program.unwrap_or(0))
+    tracks_sb.write_string(",\"is_percussion\":")
+    tracks_sb.write_string(if is_perc { "true" } else { "false" })
+    tracks_sb.write_string(",\"note_count\":")
+    write_int(tracks_sb, trk.notes.length())
+    tracks_sb.write_string(",\"notes\":[")
+
+    for n_idx, n in trk.notes {
+      if n_idx > 0 {
+        tracks_sb.write_char(',')
+      }
       total_notes += 1
       if n.pitch < min_pitch {
         min_pitch = n.pitch
@@ -156,81 +208,142 @@ fn build_playback_json(
       } else {
         extend_pedal_tick(pedals, raw_off, max_tick)
       }
-      let bend = match bends_by_ch.get(n.channel) {
-        Some(b_arr) => lookup_step_int(b_arr, n.start_tick, 8192)
-        None => 8192
+      let bend = if n.channel >= 0 && n.channel < 16 {
+        lookup_step_int(bends_by_ch[n.channel], n.start_tick, 8192)
+      } else {
+        8192
       }
       let cc7 = lookup_step_int(cc7s, n.start_tick, 100)
       let cc11 = lookup_step_int(cc11s, n.start_tick, 100)
       let eff_vel = (n.velocity * cc11 / 100 * cc7 / 100).clamp(min=1, max=127)
-      let n_obj : Map[String, Json] = Map::from_array([
-        ("start_tick", Json::number(n.start_tick.to_double())),
-        ("duration_ticks", Json::number(n.duration_ticks.to_double())),
-        ("sound_ticks", Json::number((eff_off - n.start_tick).to_double())),
-        ("pitch", Json::number(n.pitch.to_double())),
-        ("bend", Json::number(bend.to_double())),
-        ("velocity", Json::number(eff_vel.to_double())),
-        ("channel", Json::number(n.channel.to_double())),
-      ])
-      note_arr.push(Json::object(n_obj))
+
+      tracks_sb.write_string("{\"start_tick\":")
+      write_int(tracks_sb, n.start_tick)
+      tracks_sb.write_string(",\"duration_ticks\":")
+      write_int(tracks_sb, n.duration_ticks)
+      tracks_sb.write_string(",\"sound_ticks\":")
+      write_int(tracks_sb, eff_off - n.start_tick)
+      tracks_sb.write_string(",\"pitch\":")
+      write_int(tracks_sb, n.pitch)
+      tracks_sb.write_string(",\"bend\":")
+      write_int(tracks_sb, bend)
+      tracks_sb.write_string(",\"velocity\":")
+      write_int(tracks_sb, eff_vel)
+      tracks_sb.write_string(",\"channel\":")
+      write_int(tracks_sb, n.channel)
+      tracks_sb.write_char('}')
     }
-    let trk_obj : Map[String, Json] = Map::from_array([
-      ("name", Json::string(trk.name)),
-      ("channel", Json::number(trk.channel.unwrap_or(0).to_double())),
-      ("program", Json::number(trk.program.unwrap_or(0).to_double())),
-      (
-        "is_percussion",
-        Json::boolean(trk.channel == Some(9) || trk.program is None),
-      ),
-      ("note_count", Json::number(trk.notes.length().to_double())),
-      ("notes", Json::array(note_arr)),
-    ])
-    perf_tracks.push(Json::object(trk_obj))
+    tracks_sb.write_string("]}")
   }
+  lyrics_sb.write_char(']')
+  tracks_sb.write_char(']')
 
   if total_notes == 0 {
     min_pitch = 60
     max_pitch = 72
   }
 
-  let root : Map[String, Json] = Map::from_array([
-    ("title", Json::string(tune.title())),
-    ("composer", Json::string(tune.composer.unwrap_or(""))),
-    ("meter", Json::string("\{tune.meter.num}/\{tune.meter.den}")),
-    ("unit_length", Json::string("\{tune.unit_length}")),
-    ("bpm", Json::number(tune.tempo.bpm.to_double())),
-    ("ticks_per_quarter", Json::number(midi.ticks_per_quarter.to_double())),
-    ("total_ticks", Json::number(midi.total_ticks().to_double())),
-    ("duration_seconds", Json::number(midi.duration_seconds())),
-    ("total_notes", Json::number(total_notes.to_double())),
-    ("min_pitch", Json::number(min_pitch.to_double())),
-    ("max_pitch", Json::number(max_pitch.to_double())),
-    ("midi_byte_length", Json::number(output_midi.val.length().to_double())),
-    ("warnings", Json::array(warn_items)),
-    ("lyrics", Json::array(all_lyrics)),
-    ("tunes", Json::array(tune_items)),
-    ("tempos", Json::array(tempos)),
-    ("tracks", Json::array(perf_tracks)),
-  ])
-  Json::object(root)
+  let dur_ms = (midi.duration_seconds() * 1000.0).round().to_int()
+  let sb = StringBuilder()
+  sb.write_string("{\"title\":")
+  write_json_str(sb, tune.title())
+  sb.write_string(",\"composer\":")
+  write_json_str(sb, tune.composer.unwrap_or(""))
+  sb.write_string(",\"meter\":")
+  write_json_str(sb, "\{tune.meter.num}/\{tune.meter.den}")
+  sb.write_string(",\"unit_length\":")
+  write_json_str(sb, "\{tune.unit_length}")
+  sb.write_string(",\"bpm\":")
+  write_int(sb, tune.tempo.bpm)
+  sb.write_string(",\"ticks_per_quarter\":")
+  write_int(sb, midi.ticks_per_quarter)
+  sb.write_string(",\"total_ticks\":")
+  write_int(sb, max_tick)
+  sb.write_string(",\"duration_seconds\":")
+  write_millis_as_sec(sb, dur_ms)
+  sb.write_string(",\"total_notes\":")
+  write_int(sb, total_notes)
+  sb.write_string(",\"min_pitch\":")
+  write_int(sb, min_pitch)
+  sb.write_string(",\"max_pitch\":")
+  write_int(sb, max_pitch)
+  sb.write_string(",\"midi_byte_length\":")
+  write_int(sb, output_midi.val.length())
+
+  sb.write_string(",\"warnings\":[")
+  for i, w in lint_warnings {
+    if i > 0 {
+      sb.write_char(',')
+    }
+    write_json_str(sb, "\{w}")
+  }
+  sb.write_char(']')
+
+  sb.write_string(",\"lyrics\":")
+  sb.write_string(lyrics_sb.to_string())
+
+  sb.write_string(",\"tunes\":[")
+  for idx, t in tunes {
+    if idx > 0 {
+      sb.write_char(',')
+    }
+    sb.write_string("{\"index\":")
+    write_int(sb, idx)
+    sb.write_string(",\"reference\":")
+    write_int(sb, t.reference)
+    sb.write_string(",\"title\":")
+    write_json_str(sb, t.title())
+    sb.write_string(",\"meter\":")
+    write_json_str(sb, "\{t.meter.num}/\{t.meter.den}")
+    sb.write_string(",\"voices\":")
+    write_int(sb, t.voices.length())
+    sb.write_char('}')
+  }
+  sb.write_char(']')
+
+  sb.write_string(",\"tempos\":[")
+  let mut first_tempo = true
+  for trk in midi.tracks {
+    for ev in trk.events {
+      if ev.kind is Tempo(us) {
+        if !first_tempo {
+          sb.write_char(',')
+        }
+        first_tempo = false
+        sb.write_string("{\"tick\":")
+        write_int(sb, ev.tick)
+        sb.write_string(",\"us_per_quarter\":")
+        write_int(sb, us)
+        sb.write_char('}')
+      }
+    }
+  }
+  sb.write_char(']')
+
+  sb.write_string(",\"tracks\":")
+  sb.write_string(tracks_sb.to_string())
+  sb.write_char('}')
+  sb.to_string()
 }
 
 ///|
 #export_name("abc_reset_input")
 pub fn abc_reset_input() -> Unit {
-  input_buf.reset()
+  input_sb.reset()
   output_error.val = b""
 }
 
 ///|
-#export_name("abc_push_input_byte")
-pub fn abc_push_input_byte(byte_val : Int32) -> Unit {
-  input_buf.write_byte((byte_val & 0xFF).to_byte())
+#export_name("abc_push_input_char")
+pub fn abc_push_input_char(code_point : Int32) -> Unit {
+  if code_point.to_char() is Some(ch) {
+    input_sb.write_char(ch)
+  }
 }
 
 ///|
 /// Compile the buffered ABC text into both SMF `.mid` bytes and playback JSON.
-/// `flags_mask`: bit 0 = `gchord`, bit 1 = `beat_stress`, bit 2 = `permissive` (`!strict`).
+/// `flags_mask`: bit 0 = `beat_stress`, bit 1 = `permissive` (`!strict`).
 #export_name("abc_compile")
 pub fn abc_compile(
   tune_index : Int32,
@@ -242,10 +355,7 @@ pub fn abc_compile(
   gchord_on : Int32,
   flags_mask : Int32,
 ) -> Int32 {
-  let raw_bytes = input_buf.to_bytes()
-  let source = @utf8.decode(raw_bytes) catch {
-    _ => return set_error("Input is not valid UTF-8 text")
-  }
+  let source = input_sb.to_string()
   let beat_stress = (flags_mask & 1) != 0
   let strict = (flags_mask & 2) == 0
   let tunes = @abc2midi.parse_abc_all(source, strict~) catch {
@@ -268,8 +378,7 @@ pub fn abc_compile(
     err => return set_error("\{err}")
   }
   output_midi.val = midi.to_bytes()
-  let payload = build_playback_json(tunes, idx, midi)
-  output_json.val = @utf8.encode(payload.stringify())
+  output_json.val = @utf8.encode(build_playback_json_string(tunes, idx, midi))
   output_error.val = b""
   0
 }

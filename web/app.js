@@ -1,4 +1,4 @@
-import { WebMidiSynth, gmProgramName } from "./synth.js?v=0.1.2";
+import { WebMidiSynth, gmProgramName } from "./synth.js?v=0.1.3";
 
 const PRESETS = {
   greensleeves: `X:1
@@ -119,7 +119,6 @@ const TRACK_COLORS = [
   "#facc15", // yellow
 ];
 
-const utf8Enc = new TextEncoder();
 const utf8Dec = new TextDecoder();
 const synth = new WebMidiSynth();
 
@@ -198,11 +197,10 @@ function readWasmBytes(lenFn, byteFn) {
 function compileCurrentAbc(preservePosition = true) {
   if (!wasmExports) return;
   const t0 = performance.now();
-  const srcBytes = utf8Enc.encode(editor.value);
 
   wasmExports.abc_reset_input();
-  for (let i = 0; i < srcBytes.length; i++) {
-    wasmExports.abc_push_input_byte(srcBytes[i]);
+  for (const ch of editor.value) {
+    wasmExports.abc_push_input_char(ch.codePointAt(0));
   }
 
   const flagsMask =
@@ -730,7 +728,7 @@ async function bootWasmGc() {
   updateLineNumbers();
 
   try {
-    const resp = await fetch("./abc2midi.wasm?v=0.1.2");
+    const resp = await fetch("./abc2midi.wasm?v=0.1.3");
     if (!resp.ok) {
       throw new Error(`HTTP ${resp.status} loading abc2midi.wasm`);
     }

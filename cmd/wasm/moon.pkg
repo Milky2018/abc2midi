@@ -1,6 +1,5 @@
 import {
   "Milky2018/abc2midi",
-  "moonbitlang/core/buffer",
   "moonbitlang/core/encoding/utf8",
 }
 
