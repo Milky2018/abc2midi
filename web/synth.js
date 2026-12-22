@@ -120,7 +120,7 @@ function createHallImpulseBuffer(audioCtx, durationSec, decay) {
   return buf;
 }
 
-function createSynthBus(audioCtx, volumeValue = 1.0, withAnalyser = false) {
+function createSynthVoiceBus(audioCtx, hallImpulseBuf, destinationNode) {
   const comp = audioCtx.createDynamicsCompressor();
   comp.threshold.value = -12;
   comp.knee.value = 14;
@@ -128,8 +128,8 @@ function createSynthBus(audioCtx, volumeValue = 1.0, withAnalyser = false) {
   comp.attack.value = 0.003;
   comp.release.value = 0.16;
 
-  const masterGain = audioCtx.createGain();
-  masterGain.gain.value = volumeValue;
+  const voiceGate = audioCtx.createGain();
+  voiceGate.gain.value = 1.0;
 
   const dryBus = audioCtx.createGain();
   dryBus.gain.value = 0.92;
@@ -138,14 +138,25 @@ function createSynthBus(audioCtx, volumeValue = 1.0, withAnalyser = false) {
   reverbSend.gain.value = 0.2;
 
   const convolver = audioCtx.createConvolver();
-  convolver.buffer = createHallImpulseBuffer(audioCtx, 1.3, 2.6);
+  convolver.buffer = hallImpulseBuf;
 
-  let analyser = null;
   dryBus.connect(comp);
   reverbSend.connect(convolver);
   convolver.connect(comp);
-  comp.connect(masterGain);
+  comp.connect(voiceGate);
+  voiceGate.connect(destinationNode);
 
+  return { dryBus, reverbSend, convolver, comp, voiceGate };
+}
+
+function createSynthBus(audioCtx, volumeValue = 1.0, withAnalyser = false, cachedHallBuf = null) {
+  const hallImpulseBuf = cachedHallBuf || createHallImpulseBuffer(audioCtx, 1.3, 2.6);
+  const masterGain = audioCtx.createGain();
+  masterGain.gain.value = volumeValue;
+
+  const sub = createSynthVoiceBus(audioCtx, hallImpulseBuf, masterGain);
+
+  let analyser = null;
   if (withAnalyser) {
     analyser = audioCtx.createAnalyser();
     analyser.fftSize = 256;
@@ -155,7 +166,16 @@ function createSynthBus(audioCtx, volumeValue = 1.0, withAnalyser = false) {
     masterGain.connect(audioCtx.destination);
   }
 
-  return { masterGain, dryBus, reverbSend, analyser };
+  return {
+    hallImpulseBuf,
+    masterGain,
+    dryBus: sub.dryBus,
+    reverbSend: sub.reverbSend,
+    convolver: sub.convolver,
+    comp: sub.comp,
+    voiceGate: sub.voiceGate,
+    analyser,
+  };
 }
 
 function createNoiseBuffer(audioCtx, durationSec = 0.8) {
@@ -544,7 +564,11 @@ function encodeAudioBufferToWavBlob(audioBuffer) {
 export class WebMidiSynth {
   constructor() {
     this.ctx = null;
+    this.hallImpulseBuf = null;
     this.masterGain = null;
+    this.voiceGate = null;
+    this.convolver = null;
+    this.comp = null;
     this.dryBus = null;
     this.reverbSend = null;
     this.noiseBuf = null;
@@ -559,6 +583,7 @@ export class WebMidiSynth {
 
     this.volume = 1.0;
     this.isPlaying = false;
+    this._playGen = 0;
     this.speed = 1.0;
     this.playOffsetSec = 0;
     this.audioStartTime = 0;
@@ -567,21 +592,42 @@ export class WebMidiSynth {
     this.onEnded = null;
   }
 
-  async ensureContext() {
-    if (!this.ctx) {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  // Pre-build AudioContext and impulse/noise buffers off the click critical path
+  warmup() {
+    if (this.ctx) return;
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    try {
+      this.ctx = new AudioCtx({ latencyHint: "interactive" });
+    } catch (_) {
       this.ctx = new AudioCtx();
-      const bus = createSynthBus(this.ctx, this.volume, true);
-      this.masterGain = bus.masterGain;
-      this.dryBus = bus.dryBus;
-      this.reverbSend = bus.reverbSend;
-      this.noiseBuf = createNoiseBuffer(this.ctx);
-      this.analyser = bus.analyser;
     }
-    if (this.ctx.state !== "running") {
+    const bus = createSynthBus(this.ctx, this.volume, true, null);
+    this.hallImpulseBuf = bus.hallImpulseBuf;
+    this.masterGain = bus.masterGain;
+    this.voiceGate = bus.voiceGate;
+    this.convolver = bus.convolver;
+    this.comp = bus.comp;
+    this.dryBus = bus.dryBus;
+    this.reverbSend = bus.reverbSend;
+    this.noiseBuf = createNoiseBuffer(this.ctx);
+    this.analyser = bus.analyser;
+  }
+
+  // Proactively unlock/resume audio context on user pointerdown before click fires
+  unlock() {
+    this.warmup();
+    if (this.ctx && this.ctx.state !== "running") {
+      this.ctx.resume().catch(() => {});
+    }
+  }
+
+  async ensureContext() {
+    this.warmup();
+    if (this.ctx && this.ctx.state !== "running") {
       await this.ctx.resume();
     }
-    return this.ctx.state;
+    return this.ctx ? this.ctx.state : "closed";
   }
 
   setVolume(vol) {
@@ -645,7 +691,7 @@ export class WebMidiSynth {
 
     this.playOffsetSec = Math.min(prevSec, this.timeline.totalSec);
     if (wasPlaying && this.playOffsetSec < this.timeline.totalSec) {
-      this.play();
+      this._startPlaybackSync();
     }
   }
 
@@ -661,16 +707,20 @@ export class WebMidiSynth {
     const clamped = Math.max(0.4, Math.min(2.0, newSpeed));
     if (this.isPlaying && this.ctx) {
       this.playOffsetSec = this.getCurrentScoreSec();
-      this.audioStartTime = this.ctx.currentTime;
-      this.silenceAllActiveNodes();
+      this.speed = clamped;
+      this.silenceAllActiveNodes(true);
+      this.audioStartTime = this.ctx.currentTime + 0.006;
       this.seekCursorTo(this.playOffsetSec);
+      this.scheduleSustainingNotesAt(this.playOffsetSec);
+      this.scheduleWindow();
+      return;
     }
     this.speed = clamped;
   }
 
   getCurrentScoreSec() {
     if (!this.timeline) return 0;
-    if (!this.isPlaying || !this.ctx) {
+    if (!this.isPlaying || !this.ctx || this.ctx.state !== "running") {
       return this.playOffsetSec;
     }
     const elapsedWall = Math.max(0, this.ctx.currentTime - this.audioStartTime);
@@ -687,9 +737,11 @@ export class WebMidiSynth {
     const clamped = Math.max(0, Math.min(this.timeline.totalSec, targetSec));
     this.playOffsetSec = clamped;
     if (this.isPlaying && this.ctx) {
-      this.audioStartTime = this.ctx.currentTime;
-      this.silenceAllActiveNodes();
+      this.silenceAllActiveNodes(true);
+      this.audioStartTime = this.ctx.currentTime + 0.006;
       this.seekCursorTo(clamped);
+      this.scheduleSustainingNotesAt(clamped);
+      this.scheduleWindow();
     }
   }
 
@@ -707,21 +759,78 @@ export class WebMidiSynth {
     this.noteCursor = lo;
   }
 
-  async play() {
-    if (!this.score || !this.timeline) return;
-    await this.ensureContext();
+  // Immediately sound any pitched notes that started before `scoreSec` and are still sustaining
+  // across `scoreSec`, eliminating the 500ms-1000ms silent gap when resuming mid-note.
+  scheduleSustainingNotesAt(scoreSec) {
+    if (!this.ctx || scoreSec <= 0.005) return;
+    const limit = Math.min(this.noteCursor, this.flatNotes.length);
+    const when = Math.max(this.ctx.currentTime, this.audioStartTime);
+    for (let i = 0; i < limit; i++) {
+      const note = this.flatNotes[i];
+      if (note.channel === 9) continue; // skip one-shot percussion hits already struck in the past
+      const remScoreSec = note.startSec + note.durSec - scoreSec;
+      if (remScoreSec <= 0.025) continue;
+      if (!this.isTrackAudible(note.trackIdx)) continue;
+
+      const remWallDur = remScoreSec / this.speed;
+      const resumeVel = Math.max(16, Math.round(note.velocity * 0.88));
+      const record = scheduleVoiceOnBus(
+        this.ctx,
+        this.dryBus,
+        this.reverbSend,
+        this.noiseBuf,
+        note.channel,
+        note.program,
+        note.pitch,
+        note.bend,
+        resumeVel,
+        when,
+        remWallDur,
+        note.trackIdx,
+      );
+      record.when = when;
+      this.activeNodes.add(record);
+      record.oscs[0].onended = () => {
+        this.activeNodes.delete(record);
+        try {
+          record.panner.disconnect();
+        } catch (_) {}
+      };
+    }
+  }
+
+  _startPlaybackSync() {
+    if (!this.score || !this.timeline || !this.ctx) return;
     if (this.playOffsetSec >= this.timeline.totalSec - 0.02) {
       this.playOffsetSec = 0;
     }
-    this.audioStartTime = this.ctx.currentTime + 0.025;
+    this.audioStartTime = this.ctx.currentTime + 0.006;
     this.seekCursorTo(this.playOffsetSec);
     this.isPlaying = true;
     if (this.timerId) clearInterval(this.timerId);
+    this.scheduleSustainingNotesAt(this.playOffsetSec);
     this.scheduleWindow();
-    this.timerId = setInterval(() => this.scheduleWindow(), 25);
+    this.timerId = setInterval(() => this.scheduleWindow(), 20);
+  }
+
+  async play() {
+    if (!this.score || !this.timeline) return;
+    const gen = ++this._playGen;
+    this.warmup();
+    if (this.ctx && this.ctx.state === "running") {
+      this._startPlaybackSync();
+      return;
+    }
+    this.isPlaying = true;
+    await this.ensureContext();
+    if (gen !== this._playGen || !this.isPlaying) {
+      return;
+    }
+    this._startPlaybackSync();
   }
 
   pause() {
+    this._playGen++;
     if (!this.isPlaying) return;
     this.playOffsetSec = this.getCurrentScoreSec();
     this.isPlaying = false;
@@ -729,10 +838,11 @@ export class WebMidiSynth {
       clearInterval(this.timerId);
       this.timerId = null;
     }
-    this.silenceAllActiveNodes();
+    this.silenceAllActiveNodes(true);
   }
 
   stop() {
+    this._playGen++;
     this.isPlaying = false;
     if (this.timerId) {
       clearInterval(this.timerId);
@@ -740,27 +850,63 @@ export class WebMidiSynth {
     }
     this.playOffsetSec = 0;
     this.noteCursor = 0;
-    this.silenceAllActiveNodes();
+    this.silenceAllActiveNodes(true);
   }
 
-  silenceAllActiveNodes() {
+  silenceAllActiveNodes(flushReverb = true) {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
+    const fadeSec = 0.010;
+
     for (const item of this.activeNodes) {
       try {
         item.gain.gain.cancelScheduledValues(now);
-        item.gain.gain.setTargetAtTime(0.0001, now, 0.015);
+        item.gain.gain.setValueAtTime(item.gain.gain.value, now);
+        item.gain.gain.linearRampToValueAtTime(0.0001, now + fadeSec);
+        const stopTime = item.when !== undefined && item.when > now ? now : now + fadeSec + 0.004;
         for (const osc of item.oscs) {
-          osc.stop(now + 0.06);
+          osc.stop(stopTime);
         }
       } catch (_) {}
     }
     this.activeNodes.clear();
+
+    // Fade out and swap the wet/dry sub-bus so the 1.3s ConvolverNode reverb tail
+    // and DynamicsCompressor release stop cleanly in 10ms instead of ringing for ~1s.
+    if (flushReverb && this.voiceGate && this.masterGain && this.hallImpulseBuf) {
+      const oldGate = this.voiceGate;
+      const oldDry = this.dryBus;
+      const oldRev = this.reverbSend;
+      const oldConv = this.convolver;
+      const oldComp = this.comp;
+      try {
+        oldGate.gain.cancelScheduledValues(now);
+        oldGate.gain.setValueAtTime(oldGate.gain.value, now);
+        oldGate.gain.linearRampToValueAtTime(0.0, now + fadeSec);
+      } catch (_) {}
+
+      const fresh = createSynthVoiceBus(this.ctx, this.hallImpulseBuf, this.masterGain);
+      this.dryBus = fresh.dryBus;
+      this.reverbSend = fresh.reverbSend;
+      this.convolver = fresh.convolver;
+      this.comp = fresh.comp;
+      this.voiceGate = fresh.voiceGate;
+
+      setTimeout(() => {
+        try {
+          oldDry.disconnect();
+          oldRev.disconnect();
+          oldConv.disconnect();
+          oldComp.disconnect();
+          oldGate.disconnect();
+        } catch (_) {}
+      }, 35);
+    }
   }
 
   scheduleWindow() {
     if (!this.isPlaying || !this.ctx || !this.timeline) return;
-    const lookaheadWall = 0.16;
+    const lookaheadWall = 0.08;
     const curScoreSec = this.getCurrentScoreSec();
     const horizonScoreSec = curScoreSec + lookaheadWall * this.speed;
 
@@ -774,6 +920,7 @@ export class WebMidiSynth {
       const wallDur = note.durSec / this.speed;
       if (wallWhen + wallDur < this.ctx.currentTime) continue;
 
+      const startAt = Math.max(this.ctx.currentTime, wallWhen);
       const record = scheduleVoiceOnBus(
         this.ctx,
         this.dryBus,
@@ -784,10 +931,11 @@ export class WebMidiSynth {
         note.pitch,
         note.bend,
         note.velocity,
-        Math.max(this.ctx.currentTime, wallWhen),
+        startAt,
         wallDur,
         note.trackIdx,
       );
+      record.when = startAt;
       this.activeNodes.add(record);
       record.oscs[0].onended = () => {
         this.activeNodes.delete(record);

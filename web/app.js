@@ -584,10 +584,14 @@ editor.addEventListener("keydown", async (e) => {
     e.preventDefault();
     if (synth.isPlaying) {
       synth.pause();
+      updatePlayButtonUI();
     } else {
-      await synth.play();
+      const p = synth.play();
+      updatePlayButtonUI();
+      await p;
+      updatePlayButtonUI();
     }
-    updatePlayButtonUI();
+    drawPianoRoll();
   }
 });
 
@@ -636,14 +640,26 @@ volumeSlider.addEventListener("input", () => {
 });
 synth.setVolume(parseInt(volumeSlider.value, 10) / 100);
 
+// Pre-unlock audio context on pointerdown (~50-80ms before click fires)
+playBtn.addEventListener("pointerdown", () => {
+  if (!synth.isPlaying) {
+    synth.unlock();
+  }
+});
+
 playBtn.addEventListener("click", async () => {
   if (synth.isPlaying) {
     synth.pause();
+    updatePlayButtonUI();
+    drawPianoRoll();
   } else {
-    await synth.play();
+    const p = synth.play();
+    updatePlayButtonUI();
+    drawPianoRoll();
+    await p;
+    updatePlayButtonUI();
+    drawPianoRoll();
   }
-  updatePlayButtonUI();
-  drawPianoRoll();
 });
 
 stopBtn.addEventListener("click", () => {
@@ -741,6 +757,7 @@ async function bootWasmGc() {
     wasmStatusText.textContent = `wasm-gc · ${kb} KB`;
 
     compileCurrentAbc(false);
+    setTimeout(() => synth.warmup(), 0);
     requestAnimationFrame(animationLoop);
   } catch (err) {
     wasmBadge.classList.remove("loading");
