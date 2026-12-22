@@ -11,7 +11,7 @@
 
 name = "Milky2018/abc2midi"
 
-version = "1.0.0"
+version = "0.1.0"
 
 readme = "README.mbt.md"
 

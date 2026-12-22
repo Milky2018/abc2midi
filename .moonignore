@@ -1,0 +1,13 @@
+.DS_Store
+_build/
+target/
+target
+.mooncakes/
+.moonagent/
+
+# Exclude GitHub Pages Web Studio bundle, build scripts, agent instructions, and binary MIDI/WAV outputs
+web/
+scripts/
+AGENTS.md
+examples/*.mid
+examples/*.wav
