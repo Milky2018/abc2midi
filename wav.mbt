@@ -154,7 +154,7 @@ fn extract_synth_events(
     if trk.notes.length() == 0 {
       continue
     }
-    let bends : Array[(Int32, Int32)] = []
+    let bends_by_ch : Map[Int32, Array[(Int32, Int32)]] = Map([])
     let cc7s : Array[(Int32, Int32)] = []
     let cc11s : Array[(Int32, Int32)] = []
     let progs : Array[(Int32, Int32)] = []
@@ -163,7 +163,17 @@ fn extract_synth_events(
 
     for ev in trk.events {
       match ev.kind {
-        PitchBend(value~, ..) => bends.push((ev.tick, value))
+        PitchBend(channel~, value~) => {
+          let arr = match bends_by_ch.get(channel) {
+            Some(existing) => existing
+            None => {
+              let fresh : Array[(Int32, Int32)] = []
+              bends_by_ch[channel] = fresh
+              fresh
+            }
+          }
+          arr.push((ev.tick, value))
+        }
         ControlChange(controller=7, value~, ..) => cc7s.push((ev.tick, value))
         ControlChange(controller=11, value~, ..) => cc11s.push((ev.tick, value))
         ControlChange(controller=64, value~, ..) =>
@@ -172,7 +182,7 @@ fn extract_synth_events(
         _ => ()
       }
     }
-    bends.sort_by((a, b) => a.0.compare(b.0))
+    bends_by_ch.each((_, arr) => arr.sort_by((a, b) => a.0.compare(b.0)))
     cc7s.sort_by((a, b) => a.0.compare(b.0))
     cc11s.sort_by((a, b) => a.0.compare(b.0))
     progs.sort_by((a, b) => a.0.compare(b.0))
@@ -188,7 +198,10 @@ fn extract_synth_events(
       let s0 = tick_to_seconds(segs, tpq, n.start_tick)
       let s1 = tick_to_seconds(segs, tpq, eff_off)
       let dur_sec = if s1 - s0 > 0.018 { s1 - s0 } else { 0.018 }
-      let bend = lookup_step_value(bends, n.start_tick, 8192)
+      let bend = match bends_by_ch.get(n.channel) {
+        Some(b_arr) => lookup_step_value(b_arr, n.start_tick, 8192)
+        None => 8192
+      }
       let cc7 = lookup_step_value(cc7s, n.start_tick, 100)
       let cc11 = lookup_step_value(cc11s, n.start_tick, 100)
       let combined_expr = (cc11 * cc7 / 100).clamp(min=1, max=127)

@@ -145,6 +145,7 @@ fn synthesize_drone_track(
   used_channels : Map[Int32, Bool],
   channel_cursor : Ref[Int32],
   whole_ticks : Int32,
+  tuning_bend : Int32,
 ) -> MidiTrack? {
   let mut any_active = false
   for seg in segments {
@@ -202,6 +203,10 @@ fn synthesize_drone_track(
   let mut cur_prog = merged[0].2
   events.push({ tick: 0, kind: TrackName(track_name), })
   events.push({ tick: 0, kind: ProgramChange(channel~, program=cur_prog), })
+  if tuning_bend != 8192 {
+    emit_rpn_bend_sensitivity(events, channel)
+    events.push({ tick: 0, kind: PitchBend(channel~, value=tuning_bend), })
+  }
 
   for span in merged {
     let (s_start, s_end, prog, p1, p2, v1, v2) = span

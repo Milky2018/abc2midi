@@ -780,3 +780,176 @@ test "beat/beatstring/beatmod, stressmodel 2 swing micro-timing, rtranspose/c, g
   }
   assert_true(saw_cc7 && saw_porta)
 }
+
+///|
+test "UTF-8 BOM/CRLF, K:Hp Highland Bagpipe key, cross-volta ties, and & overlay cross-bar ties" {
+  // Leading UTF-8 BOM + Windows CRLF line endings + K:Hp (`^f ^c =g`, A Mixolydian)
+  let bom_hp = "\u{FEFF}X:1\r\nT:Bagpipe\r\nM:4/4\r\nL:1/4\r\nK:Hp\r\nA c f g |\r\n"
+  let m_hp = @abc2midi.compile_abc_to_midi(bom_hp)
+  // A4=69, C#5=73 (`^c`), F#5=78 (`^f`), G5=79 (`=g` natural!)
+  assert_eq(pitches_of_voice(m_hp, 1), [69, 73, 78, 79])
+
+  // Tie into 1st and 2nd volta endings: `|: C2- |1 C2 D2 :|2 C4 |`
+  let volta_tie = @abc2midi.compile_abc_to_midi(
+    "M:4/4\nL:1/4\nK:C\n|: C2- |1 C2 D2 :|2 C4 |",
+    normal_gate_percent=100,
+  )
+  // Pass 1: C2- + C2 = 1920 ticks, then D2 = 960 ticks; Pass 2: C2- + C4 = 2880 ticks -> 3 notes total!
+  assert_eq(volta_tie.tracks[1].notes.length(), 3)
+  assert_eq(durations_of_voice(volta_tie, 1), [1920, 960, 2880])
+
+  // `&` Voice Overlay cross-bar tie in the overlaid left-hand bass voice (`c4 & E4- | g4 & E4 |`)
+  let overlay_tie = @abc2midi.compile_abc_to_midi(
+    "M:4/4\nL:1/4\nK:C\nc4 & E4- | g4 & E4 |",
+    normal_gate_percent=100,
+  )
+  let ov_notes = overlay_tie.tracks[1].notes
+  // 3 notes: E4 sustained across both bars (3840 ticks), c5 in bar 1 (1920), g5 in bar 2 (1920)
+  assert_eq(ov_notes.length(), 3)
+  assert_eq(
+    (ov_notes[0].pitch, ov_notes[0].start_tick, ov_notes[0].duration_ticks),
+    (64, 0, 3840),
+  )
+}
+
+///|
+test "polyphonic microtonal/meantone chord channel splitting and RPN 00 00 bend sensitivity" {
+  // `[C ^/E G]` has simultaneous bend=8192 (C, G) and bend=10240 (^/E):
+  // `^/E` must be automatically split onto an auxiliary channel so C & G are not bent!
+  let micro_chord = @abc2midi.compile_abc_to_midi(
+    "M:4/4\nL:1/4\nK:C\n[C ^/E G]4 |",
+    normal_gate_percent=100,
+  )
+  let notes = micro_chord.tracks[1].notes
+  assert_eq(notes.length(), 3)
+  let ch_c = notes[0].channel
+  let ch_e = notes[1].channel
+  let ch_g = notes[2].channel
+  assert_eq(ch_c, ch_g)
+  assert_true(ch_e != ch_c)
+
+  // Verify RPN 00 00 (`CC101=0, CC100=0, CC6=2`) was emitted on `ch_e`
+  let mut saw_rpn_range = false
+  for ev in micro_chord.tracks[1].events {
+    if ev.kind is ControlChange(channel~, controller=6, value=2) &&
+      channel == ch_e {
+      saw_rpn_range = true
+    }
+  }
+  assert_true(saw_rpn_range)
+}
+
+///|
+test "source-located linter: exact line/col, cross-voice bar desync, mismatched ties, and unclosed slurs" {
+  // 1) Exact 1-based line & col on bar-length warning + caret snippet formatter
+  let src = "X:1\nM:4/4\nL:1/4\nK:C\nC D E F | C D E | G4 |"
+  let tune = @abc2midi.parse_abc(src)
+  let warns = @abc2midi.lint_tune(tune)
+  assert_eq(warns.length(), 1)
+  assert_eq(
+    (warns[0].line, warns[0].col, warns[0].bar_number),
+    (5, 11, Some(2)),
+  )
+  let snippet = @abc2midi.format_abc_diagnostic(
+    src,
+    warns[0].line,
+    warns[0].col,
+    "\{warns[0]}",
+  )
+  assert_true(snippet.contains("5 | C D E F | C D E | G4 |"))
+  assert_true(snippet.contains("^"))
+
+  // 2) Cross-voice pickup desync: V:1 has pickup `G |`, V:2 forgot pickup rest and starts with full `C4 |`
+  let desync_abc =
+    #|X:1
+    #|M:4/4
+    #|L:1/4
+    #|V:1
+    #|V:2
+    #|K:C
+    #|V:1
+    #|G | c2 B2 | c4 |
+    #|V:2
+    #|C4 | G,4 | C,4 |
+  let desync_warns = @abc2midi.lint_tune(@abc2midi.parse_abc(desync_abc))
+  assert_eq(desync_warns.length(), 1)
+  assert_true(desync_warns[0].message.contains("Cross-voice bar desync"))
+  assert_eq(desync_warns[0].voice_id, Some("2"))
+
+  // 3) Mismatched tie `C2- D2` and unclosed slur `(E F`
+  let tie_slur_warns = @abc2midi.lint_tune(
+    @abc2midi.parse_abc("M:4/4\nL:1/4\nK:C\nC2- D2 | (E2 F2 |"),
+  )
+  assert_eq(tie_slur_warns.length(), 2)
+  assert_true(tie_slur_warns[0].message.contains("Mismatched tie"))
+  assert_true(tie_slur_warns[1].message.contains("Unclosed slur"))
+}
+
+///|
+test "SMF Format 0 merge, Running Status compression, !rit.!/!accel.!/!atempo!, and Baroque A4=415Hz tuning" {
+  let score =
+    #|X:1
+    #|T:Format & Expressive Tempo Demo
+    #|M:4/4
+    #|L:1/4
+    #|Q:1/4=120
+    #|%%MIDI bassprog 32
+    #|%%MIDI chordprog 24
+    #|K:C
+    #|"C" c d e f | !rit.! "G7" g f e d | !atempo! "C" c4 |]
+  let midi_f1 = @abc2midi.compile_abc_to_midi(score)
+  assert_true(midi_f1.tracks.length() >= 4)
+
+  // Format 0 merges all tracks into 1 single track while preserving exact note counts & duration
+  let midi_f0 = midi_f1.to_format0()
+  assert_eq((midi_f0.format, midi_f0.tracks.length()), (0, 1))
+  let plain_bytes = midi_f0.to_bytes(running_status=false)
+  let compressed_bytes = midi_f0.to_bytes(running_status=true)
+  assert_true(compressed_bytes.length() < plain_bytes.length())
+
+  let s_plain = @abc2midi.inspect_midi_bytes(plain_bytes)
+  let s_comp = @abc2midi.inspect_midi_bytes(compressed_bytes)
+  assert_eq(s_plain.format, 0)
+  assert_eq(s_comp.note_on_count, s_plain.note_on_count)
+  assert_eq(s_comp.note_off_count, s_plain.note_off_count)
+  assert_eq(s_comp.total_ticks, s_plain.total_ticks)
+
+  // Verify `!rit.!` slowed total playback duration compared to steady 120 BPM (6.0s for 12 quarter beats)
+  assert_true(midi_f1.duration_seconds() > 6.2)
+
+  // Baroque A4 = 415 Hz (`~ -1.013` semitones below A440): shifts A4 (69) down to G#4 (68) with fine bend 8140
+  let baroque = @abc2midi.compile_abc_to_midi(
+    "M:4/4\nL:1/4\nK:C\nA4 |",
+    tuning_hz=415.0,
+  )
+  assert_eq(baroque.tracks[1].notes[0].pitch, 68)
+}
+
+///|
+test "property & fuzz invariants: zero panics and balanced NoteOn/NoteOff on randomized/wild ABC inputs" {
+  let alphabet : Array[String] = [
+    "C", "D", "E", "F", "G", "A", "B", "c", "d", "e", "f", "g", "^/F", "_2/5B", "z",
+    "2", "/", ">", "<", "-", "(", ")", "|", "|:", ":|", "[1", "[2", "&", "!trill!",
+    "!rit.!", "!ped!", "!*!", "\"Am\"", "\"G7\"", "{g}", "(3", " ", "\n", "$", "@",
+  ]
+  let mut seed : UInt32 = 0x1234ABCDU
+  for trial in 0..<32 {
+    let sb = StringBuilder()
+    sb.write_string("X:\{trial + 1}\nM:4/4\nL:1/8\nK:C\n")
+    for _ in 0..<48 {
+      seed = seed * 1664525U + 1013904223U
+      let idx = (seed >> 16).reinterpret_as_int() % alphabet.length()
+      sb.write_string(alphabet[idx])
+    }
+    let raw_abc = sb.to_string()
+    let midi_bytes = @abc2midi.compile_abc_to_midi_bytes(
+      raw_abc,
+      strict=false,
+      running_status=trial % 2 == 1,
+      format0=trial % 3 == 0,
+    )
+    let summary = @abc2midi.inspect_midi_bytes(midi_bytes)
+    assert_eq(summary.note_on_count, summary.note_off_count)
+    assert_true(summary.total_ticks >= 0)
+  }
+}

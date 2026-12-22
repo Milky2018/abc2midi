@@ -32,18 +32,35 @@ pub struct AbcWarning {
 
 ///|
 pub impl Show for AbcWarning with fn output(self : AbcWarning, logger : &Logger) -> Unit {
-  match (self.voice_id, self.bar_number) {
-    (Some(v), Some(bar)) =>
-      logger.write_string("Warning [V:\{v}, bar \{bar}]: \{self.message}")
-    (Some(v), None) =>
-      logger.write_string(
-        "Warning [line \{self.line}:\{self.col}, V:\{v}]: \{self.message}",
-      )
-    _ =>
-      logger.write_string(
-        "Warning [line \{self.line}:\{self.col}]: \{self.message}",
-      )
+  let loc = if self.line > 0 {
+    if self.col > 0 {
+      "line \{self.line}:\{self.col}"
+    } else {
+      "line \{self.line}"
+    }
+  } else {
+    ""
   }
+  match (loc != "", self.voice_id, self.bar_number) {
+    (true, Some(v), Some(bar)) =>
+      logger.write_string(
+        "Warning [\{loc}, V:\{v}, bar \{bar}]: \{self.message}",
+      )
+    (false, Some(v), Some(bar)) =>
+      logger.write_string("Warning [V:\{v}, bar \{bar}]: \{self.message}")
+    (true, Some(v), None) =>
+      logger.write_string("Warning [\{loc}, V:\{v}]: \{self.message}")
+    (true, None, _) => logger.write_string("Warning [\{loc}]: \{self.message}")
+    _ => logger.write_string("Warning: \{self.message}")
+  }
+}
+
+///|
+/// 1-based `(line, col)` source location of a parsed `VoiceElement`.
+#derive(Debug, Eq, ToJson)
+pub struct SourceSpan {
+  line : Int32
+  col : Int32
 }
 
 ///|
@@ -151,6 +168,15 @@ pub(all) enum HairpinKind {
 }
 
 ///|
+/// Gradual tempo transition markers (`!rit.!`, `!rall.!`, `!accel.!`, `!atempo!`).
+#derive(Debug, Eq, ToJson)
+pub(all) enum TempoChangeKind {
+  Ritardando
+  Accelerando
+  ATempo
+}
+
+///|
 /// Score navigation markers for `D.C.`, `D.S.`, `Segno`, `Fine`, and `Coda` jumps.
 #derive(Debug, Eq, ToJson)
 pub(all) enum NavKind {
@@ -248,6 +274,7 @@ pub(all) enum VoiceElement {
   ArticulationMark(Articulation)
   OrnamentMark(Ornament)
   Hairpin(HairpinKind)
+  TempoChange(TempoChangeKind)
   Pedal(Bool)
   NavMarker(NavKind)
   LyricSyllable(String)
@@ -263,11 +290,12 @@ pub(all) enum VoiceElement {
 }
 
 ///|
-/// Parsed music stream for a single voice.
+/// Parsed music stream for a single voice, paired 1-to-1 with `spans` source locations.
 #derive(Debug, Eq, ToJson)
 pub struct VoiceStream {
   def : VoiceDef
   elements : Array[VoiceElement]
+  spans : Array[SourceSpan]
 }
 
 ///|

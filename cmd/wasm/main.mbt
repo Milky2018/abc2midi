@@ -112,13 +112,23 @@ fn build_playback_json(
       all_lyrics.push(Json::object(l_obj))
     }
 
-    let bends : Array[(Int32, Int32)] = []
+    let bends_by_ch : Map[Int32, Array[(Int32, Int32)]] = Map([])
     let cc7s : Array[(Int32, Int32)] = []
     let cc11s : Array[(Int32, Int32)] = []
     let pedals : Array[(Int32, Bool)] = []
     for ev in trk.events {
       match ev.kind {
-        PitchBend(value~, ..) => bends.push((ev.tick, value))
+        PitchBend(channel~, value~) => {
+          let arr = match bends_by_ch.get(channel) {
+            Some(existing) => existing
+            None => {
+              let fresh : Array[(Int32, Int32)] = []
+              bends_by_ch[channel] = fresh
+              fresh
+            }
+          }
+          arr.push((ev.tick, value))
+        }
         ControlChange(controller=7, value~, ..) => cc7s.push((ev.tick, value))
         ControlChange(controller=11, value~, ..) => cc11s.push((ev.tick, value))
         ControlChange(controller=64, value~, ..) =>
@@ -126,7 +136,7 @@ fn build_playback_json(
         _ => ()
       }
     }
-    bends.sort_by((a, b) => a.0.compare(b.0))
+    bends_by_ch.each((_, arr) => arr.sort_by((a, b) => a.0.compare(b.0)))
     cc7s.sort_by((a, b) => a.0.compare(b.0))
     cc11s.sort_by((a, b) => a.0.compare(b.0))
     pedals.sort_by((a, b) => a.0.compare(b.0))
@@ -146,7 +156,10 @@ fn build_playback_json(
       } else {
         extend_pedal_tick(pedals, raw_off, max_tick)
       }
-      let bend = lookup_step_int(bends, n.start_tick, 8192)
+      let bend = match bends_by_ch.get(n.channel) {
+        Some(b_arr) => lookup_step_int(b_arr, n.start_tick, 8192)
+        None => 8192
+      }
       let cc7 = lookup_step_int(cc7s, n.start_tick, 100)
       let cc11 = lookup_step_int(cc11s, n.start_tick, 100)
       let eff_vel = (n.velocity * cc11 / 100 * cc7 / 100).clamp(min=1, max=127)

@@ -285,6 +285,12 @@ pub fn KeySignature::none() -> KeySignature {
 }
 
 ///|
+/// Highland Bagpipe key signature (`K:HP` / `K:Hp`: A Mixolydian with `^f ^c =g`).
+pub fn KeySignature::highland_bagpipe() -> KeySignature {
+  KeySignature::new(A, mode=Mixolydian)
+}
+
+///|
 /// Return a copy of `self` with an explicit per-step accidental override
 /// (including microtones such as `K:Dm ^c` or `K:D _/B ^1/3f`).
 pub fn KeySignature::with_explicit_accidental(
@@ -483,21 +489,24 @@ pub fn resolve_tempered_midi_and_bend(
   middle_c_pitch~ : Int32 = 60,
   octave_cents~ : Double = 1200.0,
   fifth_cents~ : Double = 700.0,
+  tuning_semitones~ : Double = 0.0,
 ) -> (Int32, Int32) {
   let semis_trunc = (alt_semitones.num / alt_semitones.den).to_int()
   let c_shift = middle_c_pitch - 60
+  let tuning_shift = tuning_semitones.round().to_int()
   let base_midi = compute_midi_pitch(
     step,
     octave,
     semis_trunc,
-    transpose=transpose + c_shift,
+    transpose=transpose + c_shift + tuning_shift,
   )
   let alt_d = alt_semitones.to_double()
   let is_standard_12tet = (octave_cents - 1200.0).abs() < 1.0e-6 &&
     (fifth_cents - 700.0).abs() < 1.0e-6
   let exact_midi = if is_standard_12tet {
     ((octave + 1) * 12 + step.semitone_offset() + transpose + c_shift).to_double() +
-    alt_d
+    alt_d +
+    tuning_semitones
   } else {
     let oct_count = (octave - 4 + step.octave_fifths_shift()).to_double() -
       4.0 * alt_d
@@ -505,7 +514,7 @@ pub fn resolve_tempered_midi_and_bend(
     let cents_from_c4 = oct_count * octave_cents +
       fifth_count * fifth_cents +
       transpose.to_double() * (octave_cents / 12.0)
-    middle_c_pitch.to_double() + cents_from_c4 / 100.0
+    middle_c_pitch.to_double() + cents_from_c4 / 100.0 + tuning_semitones
   }
   let rem_from_base = exact_midi - base_midi.to_double()
   if rem_from_base >= -2.0 && rem_from_base <= 2.0 {

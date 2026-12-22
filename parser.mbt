@@ -382,7 +382,7 @@ fn strip_comment_and_continuation(raw_line : StringView) -> (String, Bool) {
 
 ///|
 /// Parse a signed decimal integer string strictly.
-pub fn parse_signed_int(s : StringView) -> Int32? {
+fn parse_signed_int(s : StringView) -> Int32? {
   let trimmed = s.trim()
   let cur = CharCursor::new(trimmed, 1)
   if cur.eof() {
@@ -703,8 +703,10 @@ fn parse_key_with_perc(
   let mut key = if first_low == "perc" || first_low == "drum" {
     is_perc = true
     KeySignature::none()
-  } else if first_low == "none" || first_word == "HP" || first_word == "Hp" {
+  } else if first_low == "none" {
     KeySignature::none()
+  } else if first_word == "HP" || first_word == "Hp" {
+    KeySignature::highland_bagpipe()
   } else if first_word.contains("=") {
     cur.pos = start_pos
     KeySignature::c_major()
@@ -978,12 +980,31 @@ fn parse_nav_text(raw : StringView) -> NavKind? {
 }
 
 ///|
+fn parse_tempo_change_text(raw : StringView) -> TempoChangeKind? {
+  let sb = StringBuilder()
+  for ch in ascii_lower(raw.trim()) {
+    if ch != ' ' && ch != '\t' && ch != '^' && ch != '_' && ch != '.' {
+      sb.write_char(ch)
+    }
+  }
+  match sb.to_string() {
+    "rit" | "ritard" | "ritardando" | "rall" | "rallentando" => Some(Ritardando)
+    "accel" | "accelerando" => Some(Accelerando)
+    "atempo" => Some(ATempo)
+    _ => None
+  }
+}
+
+///|
 fn parse_decoration_symbol(symbol : StringView) -> VoiceElement? {
   if dynamic_velocity(symbol) is Some(vel) {
     return Some(Dynamic(vel))
   }
   if parse_nav_text(symbol) is Some(nav) {
     return Some(NavMarker(nav))
+  }
+  if parse_tempo_change_text(symbol) is Some(tc) {
+    return Some(TempoChange(tc))
   }
   match ascii_lower(symbol.trim()) {
     "." | "staccato" => Some(ArticulationMark(Staccato))
@@ -1071,9 +1092,11 @@ fn tokenize_abc_lyrics(raw : StringView) -> Array[LyricToken] {
 ///|
 fn attach_lyrics_to_slice(
   elements : Array[VoiceElement],
+  spans : Array[SourceSpan],
   start_idx : Int32,
   lyric_line : StringView,
   verse : Int32,
+  lyric_line_no : Int32,
 ) -> Unit {
   if start_idx < 0 || start_idx >= elements.length() {
     return
@@ -1082,29 +1105,36 @@ fn attach_lyrics_to_slice(
   if tokens.length() == 0 {
     return
   }
-  let tail : Array[VoiceElement] = []
+  let tail : Array[(VoiceElement, SourceSpan)] = []
   for i in start_idx..<elements.length() {
+    let sp = spans.get(i).unwrap_or({ line: lyric_line_no, col: 1, })
     match elements[i] {
       VerseLyric(verse=v, text=t, ..) =>
-        tail.push(VerseLyric(verse=v, total_verses=verse, text=t))
+        tail.push((VerseLyric(verse=v, total_verses=verse, text=t), sp))
       LyricSyllable(t) =>
-        tail.push(VerseLyric(verse=1, total_verses=verse, text=t))
-      other => tail.push(other)
+        tail.push((VerseLyric(verse=1, total_verses=verse, text=t), sp))
+      other => tail.push((other, sp))
     }
   }
   while elements.length() > start_idx {
     ignore(elements.pop())
   }
+  while spans.length() > start_idx {
+    ignore(spans.pop())
+  }
 
+  let lyr_span : SourceSpan = { line: lyric_line_no, col: 1, }
   let mut tok_idx = 0
   let mut prev_tied = false
   let mut in_overlay = false
-  for elem in tail {
+  for pair in tail {
+    let (elem, sp) = pair
     match elem {
       VoiceOverlay => {
         in_overlay = true
         prev_tied = false
         elements.push(VoiceOverlay)
+        spans.push(sp)
       }
       BarLine => {
         in_overlay = false
@@ -1112,12 +1142,14 @@ fn attach_lyrics_to_slice(
           tok_idx += 1
         }
         elements.push(BarLine)
+        spans.push(sp)
       }
       Note(n) => {
         if !in_overlay && !prev_tied && tok_idx < tokens.length() {
           match tokens[tok_idx] {
             Syllable(s) => {
               elements.push(VerseLyric(verse~, total_verses=verse, text=s))
+              spans.push(lyr_span)
               tok_idx += 1
             }
             SkipNote => tok_idx += 1
@@ -1128,12 +1160,14 @@ fn attach_lyrics_to_slice(
           prev_tied = n.tied
         }
         elements.push(Note(n))
+        spans.push(sp)
       }
       Chord(c) => {
         if !in_overlay && !prev_tied && tok_idx < tokens.length() {
           match tokens[tok_idx] {
             Syllable(s) => {
               elements.push(VerseLyric(verse~, total_verses=verse, text=s))
+              spans.push(lyr_span)
               tok_idx += 1
             }
             SkipNote => tok_idx += 1
@@ -1154,12 +1188,17 @@ fn attach_lyrics_to_slice(
           prev_tied = all_tied
         }
         elements.push(Chord(c))
+        spans.push(sp)
       }
       Rest(..) => {
         prev_tied = false
         elements.push(elem)
+        spans.push(sp)
       }
-      _ => elements.push(elem)
+      _ => {
+        elements.push(elem)
+        spans.push(sp)
+      }
     }
   }
 }
@@ -1183,6 +1222,7 @@ fn mark_last_element_tied(elements : Array[VoiceElement]) -> Unit {
       | ArticulationMark(_)
       | OrnamentMark(_)
       | Hairpin(_)
+      | TempoChange(_)
       | Pedal(_)
       | LyricSyllable(_)
       | VerseLyric(..) => continue
@@ -1213,6 +1253,7 @@ priv struct TuneBuilder {
   voice_order : Array[String]
   voice_defs : Map[String, VoiceDef]
   voice_elements : Map[String, Array[VoiceElement]]
+  voice_spans : Map[String, Array[SourceSpan]]
   voice_last_part : Map[String, Char]
   voice_last_line_start : Map[String, Int32]
   voice_last_lyric_verse : Map[String, Int32]
@@ -1247,6 +1288,7 @@ fn TuneBuilder::new(strict~ : Bool = true) -> TuneBuilder {
     voice_order: [],
     voice_defs: Map([]),
     voice_elements: Map([]),
+    voice_spans: Map([]),
     voice_last_part: Map([]),
     voice_last_line_start: Map([]),
     voice_last_lyric_verse: Map([]),
@@ -1263,11 +1305,41 @@ fn TuneBuilder::new(strict~ : Bool = true) -> TuneBuilder {
 fn TuneBuilder::emit_directive_field(
   self : TuneBuilder,
   f : InlineField,
+  line~ : Int32 = 1,
 ) -> Unit {
   if self.in_body {
     self.ensure_voice(self.active_voice_id).push(Field(f))
+    self.sync_all_spans(line, 1)
   } else {
     self.header_fields.push(f)
+  }
+}
+
+///|
+fn TuneBuilder::sync_all_spans(
+  self : TuneBuilder,
+  line : Int32,
+  col : Int32,
+) -> Unit {
+  for id in self.voice_order {
+    let elems_len = match self.voice_elements.get(id) {
+      Some(arr) => arr.length()
+      None => 0
+    }
+    let spans = match self.voice_spans.get(id) {
+      Some(existing) => existing
+      None => {
+        let fresh : Array[SourceSpan] = []
+        self.voice_spans[id] = fresh
+        fresh
+      }
+    }
+    while spans.length() < elems_len {
+      spans.push({ line, col, })
+    }
+    while spans.length() > elems_len {
+      ignore(spans.pop())
+    }
   }
 }
 
@@ -1763,12 +1835,14 @@ fn TuneBuilder::apply_inline_or_body_field(
     'w' =>
       if self.voice_last_line_start.get(self.active_voice_id) is Some(start_idx) &&
         self.voice_elements.get(self.active_voice_id) is Some(elems) {
+        self.sync_all_spans(line, 1)
+        let spans = self.voice_spans.get(self.active_voice_id).unwrap_or([])
         let verse = self.voice_last_lyric_verse
           .get(self.active_voice_id)
           .unwrap_or(0) +
           1
         self.voice_last_lyric_verse[self.active_voice_id] = verse
-        attach_lyrics_to_slice(elems, start_idx, value, verse)
+        attach_lyrics_to_slice(elems, spans, start_idx, value, verse, line)
       }
     'W' => self.words.push(value.trim().to_owned())
     'U' =>
@@ -1785,6 +1859,7 @@ fn TuneBuilder::apply_inline_or_body_field(
     'T' => self.titles.push(value.trim().to_owned())
     _ => ()
   }
+  self.sync_all_spans(line, 1)
 }
 
 ///|
@@ -1812,6 +1887,8 @@ fn TuneBuilder::apply_user_symbol_replacement(
     let inner = trimmed[1:trimmed.length() - 1].to_owned()
     if parse_nav_text(inner) is Some(nav) {
       self.ensure_voice(self.active_voice_id).push(NavMarker(nav))
+    } else if parse_tempo_change_text(inner) is Some(tc) {
+      self.ensure_voice(self.active_voice_id).push(TempoChange(tc))
     } else {
       self.ensure_voice(self.active_voice_id).push(Annotation(inner))
     }
@@ -1825,6 +1902,7 @@ fn TuneBuilder::parse_body_chunk(
   line : Int32,
 ) -> Unit raise AbcError {
   let start_elems = self.ensure_voice(self.active_voice_id)
+  self.sync_all_spans(line, 1)
   self.voice_last_line_start[self.active_voice_id] = start_elems.length()
   self.voice_last_lyric_verse[self.active_voice_id] = 0
   let preprocessed = preprocess_abc_body_chunk(
@@ -1837,6 +1915,7 @@ fn TuneBuilder::parse_body_chunk(
   while !cur.eof() {
     cur.skip_spaces()
     guard cur.peek() is Some(ch) else { break }
+    let tok_col = cur.pos + 1
     match ch {
       '`' => cur.pos += 1
       // Voice overlay `&` rewinds current measure timeline for temporary polyphony
@@ -2101,6 +2180,8 @@ fn TuneBuilder::parse_body_chunk(
         let ann_str = ann_sb.to_string()
         if parse_nav_text(ann_str) is Some(nav) {
           self.ensure_voice(self.active_voice_id).push(NavMarker(nav))
+        } else if parse_tempo_change_text(ann_str) is Some(tc) {
+          self.ensure_voice(self.active_voice_id).push(TempoChange(tc))
         } else {
           self.ensure_voice(self.active_voice_id).push(Annotation(ann_str))
         }
@@ -2220,11 +2301,13 @@ fn TuneBuilder::parse_body_chunk(
           )
         }
     }
+    self.sync_all_spans(line, tok_col)
   }
 }
 
 ///|
 fn TuneBuilder::build(self : TuneBuilder) -> AbcTune {
+  self.sync_all_spans(1, 1)
   let resolved_unit = match self.unit_length {
     Some(l) => l
     None => self.meter.default_unit_length()
@@ -2242,7 +2325,8 @@ fn TuneBuilder::build(self : TuneBuilder) -> AbcTune {
       base_def
     }
     let elements = self.voice_elements.get(id).unwrap_or([])
-    voices.push({ def, elements, })
+    let spans = self.voice_spans.get(id).unwrap_or([])
+    voices.push({ def, elements, spans, })
   }
   if voices.length() == 0 {
     let base_def = VoiceDef::new("1")
@@ -2251,17 +2335,22 @@ fn TuneBuilder::build(self : TuneBuilder) -> AbcTune {
     } else {
       base_def
     }
-    voices.push({ def, elements: [], })
+    voices.push({ def, elements: [], spans: [], })
   }
   if self.header_fields.length() > 0 {
     let prefixed : Array[VoiceElement] = []
+    let prefixed_spans : Array[SourceSpan] = []
     for f in self.header_fields {
       prefixed.push(Field(f))
+      prefixed_spans.push({ line: 1, col: 1, })
     }
     for e in voices[0].elements {
       prefixed.push(e)
     }
-    voices[0] = { ..voices[0], elements: prefixed, }
+    for sp in voices[0].spans {
+      prefixed_spans.push(sp)
+    }
+    voices[0] = { ..voices[0], elements: prefixed, spans: prefixed_spans, }
   }
   {
     reference: self.reference,
@@ -2327,6 +2416,40 @@ fn init_tune_from_file_header(
 }
 
 ///|
+/// Normalize raw ABC file text by stripping a leading UTF-8 BOM (`\u{FEFF}`)
+/// and converting CRLF (`\r\n`) or standalone CR (`\r`) line endings into `\n`.
+fn normalize_abc_source(source : String) -> Array[String] {
+  let chars : Array[Char] = []
+  for ch in source {
+    chars.push(ch)
+  }
+  let mut i = if chars.get(0) == Some('\u{FEFF}') { 1 } else { 0 }
+  let lines : Array[String] = []
+  let mut sb = StringBuilder()
+  while i < chars.length() {
+    let ch = chars[i]
+    if ch == '\r' {
+      lines.push(sb.to_string())
+      sb = StringBuilder()
+      if chars.get(i + 1) == Some('\n') {
+        i += 2
+      } else {
+        i += 1
+      }
+    } else if ch == '\n' {
+      lines.push(sb.to_string())
+      sb = StringBuilder()
+      i += 1
+    } else {
+      sb.write_char(ch)
+      i += 1
+    }
+  }
+  lines.push(sb.to_string())
+  lines
+}
+
+///|
 /// Parse all ABC tunes contained in `source`. When `strict` is `false`, non-fatal
 /// syntax issues are recorded in each `AbcTune::warnings` list and recovered cleanly.
 pub fn parse_abc_all(
@@ -2346,10 +2469,7 @@ pub fn parse_abc_all(
   let mut continued_line = 1
   let mut has_continuation = false
 
-  let raw_lines : Array[String] = []
-  for part in source.split("\n") {
-    raw_lines.push(part.to_owned())
-  }
+  let raw_lines = normalize_abc_source(source)
 
   for idx, raw in raw_lines {
     let line_no = idx + 1

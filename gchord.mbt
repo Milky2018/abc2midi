@@ -353,6 +353,7 @@ fn synthesize_gchord_tracks(
   used_channels : Map[Int32, Bool],
   channel_cursor : Ref[Int32],
   whole_ticks : Int32,
+  tuning_bend : Int32,
 ) -> Array[MidiTrack] {
   let mut has_active = false
   let mut split_bass = false
@@ -388,6 +389,13 @@ fn synthesize_gchord_tracks(
     tick: 0,
     kind: ProgramChange(channel=chord_ch, program=cur_chord_prog),
   })
+  if tuning_bend != 8192 {
+    emit_rpn_bend_sensitivity(chord_events, chord_ch)
+    chord_events.push({
+      tick: 0,
+      kind: PitchBend(channel=chord_ch, value=tuning_bend),
+    })
+  }
 
   let bass_notes : Array[MidiNote] = []
   let bass_events : Array[MidiEvent] = []
@@ -400,6 +408,13 @@ fn synthesize_gchord_tracks(
       tick: 0,
       kind: ProgramChange(channel=bass_ch, program=cur_bass_prog),
     })
+    if tuning_bend != 8192 {
+      emit_rpn_bend_sensitivity(bass_events, bass_ch)
+      bass_events.push({
+        tick: 0,
+        kind: PitchBend(channel=bass_ch, value=tuning_bend),
+      })
+    }
   }
 
   for ctl in extra_controls {

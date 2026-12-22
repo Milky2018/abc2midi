@@ -2,19 +2,18 @@
 package "Milky2018/abc2midi"
 
 import {
-  "moonbitlang/core/buffer",
   "moonbitlang/core/debug",
   "moonbitlang/core/json",
 }
 
 // Values
-pub fn compile_abc_to_midi(String, tune_index? : Int32, ticks_per_quarter? : Int32, default_program? : Int32, default_velocity? : Int32, global_transpose? : Int32, gchord? : Bool, gchord_program? : Int32, beat_stress? : Bool, normal_gate_percent? : Int32, strict? : Bool) -> MidiFile raise AbcError
+pub fn compile_abc_to_midi(String, tune_index? : Int32, ticks_per_quarter? : Int32, default_program? : Int32, default_velocity? : Int32, global_transpose? : Int32, gchord? : Bool, gchord_program? : Int32, beat_stress? : Bool, normal_gate_percent? : Int32, tuning_hz? : Double, strict? : Bool) -> MidiFile raise AbcError
 
-pub fn compile_abc_to_midi_bytes(String, tune_index? : Int32, ticks_per_quarter? : Int32, default_program? : Int32, default_velocity? : Int32, global_transpose? : Int32, gchord? : Bool, gchord_program? : Int32, beat_stress? : Bool, normal_gate_percent? : Int32, strict? : Bool) -> Bytes raise AbcError
+pub fn compile_abc_to_midi_bytes(String, tune_index? : Int32, ticks_per_quarter? : Int32, default_program? : Int32, default_velocity? : Int32, global_transpose? : Int32, gchord? : Bool, gchord_program? : Int32, beat_stress? : Bool, normal_gate_percent? : Int32, tuning_hz? : Double, running_status? : Bool, format0? : Bool, strict? : Bool) -> Bytes raise AbcError
 
-pub fn compile_abc_to_wav_bytes(String, tune_index? : Int32, sample_rate? : Int32, default_program? : Int32, default_velocity? : Int32, global_transpose? : Int32, gchord? : Bool, gchord_program? : Int32, beat_stress? : Bool, normal_gate_percent? : Int32, strict? : Bool) -> Bytes raise AbcError
+pub fn compile_abc_to_wav_bytes(String, tune_index? : Int32, sample_rate? : Int32, default_program? : Int32, default_velocity? : Int32, global_transpose? : Int32, gchord? : Bool, gchord_program? : Int32, beat_stress? : Bool, normal_gate_percent? : Int32, tuning_hz? : Double, strict? : Bool) -> Bytes raise AbcError
 
-pub fn compile_tune_to_midi(AbcTune, ticks_per_quarter? : Int32, default_program? : Int32, default_velocity? : Int32, global_transpose? : Int32, gchord? : Bool, gchord_program? : Int32, beat_stress? : Bool, normal_gate_percent? : Int32) -> MidiFile raise AbcError
+pub fn compile_tune_to_midi(AbcTune, ticks_per_quarter? : Int32, default_program? : Int32, default_velocity? : Int32, global_transpose? : Int32, gchord? : Bool, gchord_program? : Int32, beat_stress? : Bool, normal_gate_percent? : Int32, tuning_hz? : Double) -> MidiFile raise AbcError
 
 pub fn compute_articulation_gate(ArrayView[Articulation], in_legato_slur~ : Bool, normal_gate_percent~ : Int32) -> Rat
 
@@ -29,6 +28,8 @@ pub fn default_percussion_midi_pitch(DiatonicStep, Int32, Accidental?) -> Int32
 pub fn expand_repeats(ArrayView[VoiceElement]) -> Array[VoiceElement]
 
 pub fn expand_voice_structure(ArrayView[VoiceElement], ArrayView[Char]) -> Array[VoiceElement]
+
+pub fn format_abc_diagnostic(String, Int32, Int32, String) -> String
 
 pub fn inspect_midi_bytes(BytesView) -> MidiSummary raise AbcError
 
@@ -46,15 +47,11 @@ pub fn parse_meter(StringView, line? : Int32) -> Meter raise AbcError
 
 pub fn parse_part_order(StringView) -> Array[Char]
 
-pub fn parse_signed_int(StringView) -> Int32?
-
 pub fn parse_tempo(StringView, line? : Int32) -> Tempo raise AbcError
 
 pub fn parse_unit_length(StringView, line? : Int32) -> Rat raise AbcError
 
-pub fn resolve_tempered_midi_and_bend(DiatonicStep, Int32, Rat, transpose? : Int32, middle_c_pitch? : Int32, octave_cents? : Double, fifth_cents? : Double) -> (Int32, Int32)
-
-pub fn write_vlq(@buffer.Buffer, Int32) -> Unit
+pub fn resolve_tempered_midi_and_bend(DiatonicStep, Int32, Rat, transpose? : Int32, middle_c_pitch? : Int32, octave_cents? : Double, fifth_cents? : Double, tuning_semitones? : Double) -> (Int32, Int32)
 
 // Errors
 #derive(Eq, @debug.Debug)
@@ -236,6 +233,7 @@ pub struct KeySignature {
 }
 pub fn KeySignature::alteration_for(Self, DiatonicStep) -> Int32
 pub fn KeySignature::c_major() -> Self
+pub fn KeySignature::highland_bagpipe() -> Self
 pub fn KeySignature::micro_alteration_for(Self, DiatonicStep) -> Rat
 pub fn KeySignature::midi_fifths(Self) -> Int32
 pub fn KeySignature::new(DiatonicStep, tonic_accidental? : Int32, mode? : Mode) -> Self
@@ -284,7 +282,8 @@ pub struct MidiFile {
 }
 pub fn MidiFile::duration_seconds(Self) -> Double
 pub fn MidiFile::from_bytes(BytesView) -> Self raise AbcError
-pub fn MidiFile::to_bytes(Self) -> Bytes
+pub fn MidiFile::to_bytes(Self, running_status? : Bool) -> Bytes
+pub fn MidiFile::to_format0(Self) -> Self
 pub fn MidiFile::to_wav_bytes(Self, sample_rate? : Int32) -> Bytes
 pub fn MidiFile::total_ticks(Self) -> Int32
 
@@ -399,6 +398,12 @@ pub impl Show for Rat
 pub impl Sub for Rat
 
 #derive(Eq, @debug.Debug, @json.ToJson)
+pub struct SourceSpan {
+  line : Int32
+  col : Int32
+}
+
+#derive(Eq, @debug.Debug, @json.ToJson)
 pub struct Tempo {
   beat_unit : Rat
   bpm : Int32
@@ -406,6 +411,13 @@ pub struct Tempo {
 }
 pub fn Tempo::default() -> Self
 pub fn Tempo::microseconds_per_quarter(Self) -> Int32
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub(all) enum TempoChangeKind {
+  Ritardando
+  Accelerando
+  ATempo
+}
 
 #derive(Eq, @debug.Debug, @json.ToJson)
 pub struct TupletSpec {
@@ -440,6 +452,7 @@ pub(all) enum VoiceElement {
   ArticulationMark(Articulation)
   OrnamentMark(Ornament)
   Hairpin(HairpinKind)
+  TempoChange(TempoChangeKind)
   Pedal(Bool)
   NavMarker(NavKind)
   LyricSyllable(String)
@@ -458,6 +471,7 @@ pub(all) enum VoiceElement {
 pub struct VoiceStream {
   def : VoiceDef
   elements : Array[VoiceElement]
+  spans : Array[SourceSpan]
 }
 
 // Type aliases

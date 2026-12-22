@@ -216,6 +216,7 @@ fn peek_following_broken_rhythm(
       | ArticulationMark(_)
       | OrnamentMark(_)
       | Hairpin(_)
+      | TempoChange(_)
       | Pedal(_)
       | LyricSyllable(_)
       | VerseLyric(..)
@@ -278,7 +279,53 @@ fn meter_to_midi_time_sig(meter : Meter) -> (Int32, Int32, Int32) {
 }
 
 ///|
+priv struct VoiceChannelSlot {
+  mut channel : Int32
+  mut active_bend : Int32
+  mut busy_until_tick : Int32
+  mut rpn_emitted : Bool
+}
+
+///|
+priv struct VoiceChannelPool {
+  slots : Array[VoiceChannelSlot]
+  mut current_program : Int32
+  mut pedal_down : Bool
+  mut last_cc11 : Int32
+}
+
+///|
+fn emit_rpn_bend_sensitivity(
+  events : Array[MidiEvent],
+  channel : Int32,
+) -> Unit {
+  // Standard MIDI RPN 00 00 (Pitch Bend Sensitivity) = ±2 semitones, 0 cents
+  events.push({
+    tick: 0,
+    kind: ControlChange(channel~, controller=101, value=0),
+  })
+  events.push({
+    tick: 0,
+    kind: ControlChange(channel~, controller=100, value=0),
+  })
+  events.push({ tick: 0, kind: ControlChange(channel~, controller=6, value=2), })
+  events.push({
+    tick: 0,
+    kind: ControlChange(channel~, controller=38, value=0),
+  })
+  events.push({
+    tick: 0,
+    kind: ControlChange(channel~, controller=101, value=127),
+  })
+  events.push({
+    tick: 0,
+    kind: ControlChange(channel~, controller=100, value=127),
+  })
+}
+
+///|
 priv struct PendingTie {
+  overlay_layer : Int32
   step : DiatonicStep
   octave : Int32
   midi_pitch : Int32
@@ -289,6 +336,188 @@ priv struct PendingTie {
   channel : Int32
   velocity : Int32
   mut touched : Bool
+}
+
+///|
+fn VoiceChannelPool::new(
+  primary_channel : Int32,
+  init_program : Int32,
+) -> VoiceChannelPool {
+  {
+    slots: [
+      {
+        channel: primary_channel,
+        active_bend: 8192,
+        busy_until_tick: 0,
+        rpn_emitted: false,
+      },
+    ],
+    current_program: init_program,
+    pedal_down: false,
+    last_cc11: -1,
+  }
+}
+
+///|
+fn VoiceChannelPool::primary_channel(self : VoiceChannelPool) -> Int32 {
+  self.slots[0].channel
+}
+
+///|
+fn VoiceChannelPool::broadcast_cc(
+  self : VoiceChannelPool,
+  events : Array[MidiEvent],
+  tick : Int32,
+  controller : Int32,
+  value : Int32,
+) -> Unit {
+  for slot in self.slots {
+    events.push({
+      tick,
+      kind: ControlChange(channel=slot.channel, controller~, value~),
+    })
+  }
+}
+
+///|
+fn VoiceChannelPool::broadcast_program(
+  self : VoiceChannelPool,
+  events : Array[MidiEvent],
+  tick : Int32,
+  program : Int32,
+) -> Unit {
+  self.current_program = program
+  for slot in self.slots {
+    events.push({ tick, kind: ProgramChange(channel=slot.channel, program~), })
+  }
+}
+
+///|
+fn VoiceChannelPool::extend_channel_busy(
+  self : VoiceChannelPool,
+  channel : Int32,
+  end_tick : Int32,
+) -> Unit {
+  for slot in self.slots {
+    if slot.channel == channel && end_tick > slot.busy_until_tick {
+      slot.busy_until_tick = end_tick
+    }
+  }
+}
+
+///|
+fn VoiceChannelPool::reset_all_bends(
+  self : VoiceChannelPool,
+  events : Array[MidiEvent],
+  end_tick : Int32,
+) -> Unit {
+  for slot in self.slots {
+    if slot.active_bend != 8192 {
+      events.push({
+        tick: end_tick,
+        kind: PitchBend(channel=slot.channel, value=8192),
+      })
+      slot.active_bend = 8192
+    }
+  }
+}
+
+///|
+fn VoiceChannelPool::acquire_for_bend(
+  self : VoiceChannelPool,
+  target_bend : Int32,
+  start_tick : Int32,
+  end_tick : Int32,
+  is_percussion : Bool,
+  pending_ties : ArrayView[PendingTie],
+  events : Array[MidiEvent],
+  used_channels : Map[Int32, Bool],
+  channel_cursor : Ref[Int32],
+) -> Int32 {
+  if is_percussion {
+    return self.slots[0].channel
+  }
+  // Pass 1: reuse a slot already tuned to `target_bend` with no conflicting open tie
+  for slot in self.slots {
+    let mut conflict = false
+    for tie in pending_ties {
+      if tie.channel == slot.channel && tie.pitch_bend != target_bend {
+        conflict = true
+        break
+      }
+    }
+    if !conflict && slot.active_bend == target_bend {
+      if target_bend != 8192 && !slot.rpn_emitted {
+        emit_rpn_bend_sensitivity(events, slot.channel)
+        slot.rpn_emitted = true
+      }
+      if end_tick > slot.busy_until_tick {
+        slot.busy_until_tick = end_tick
+      }
+      return slot.channel
+    }
+  }
+  // Pass 2: retune an idle existing slot whose previous notes have finished sounding
+  for slot in self.slots {
+    let mut conflict = false
+    for tie in pending_ties {
+      if tie.channel == slot.channel && tie.pitch_bend != target_bend {
+        conflict = true
+        break
+      }
+    }
+    if !conflict && slot.busy_until_tick <= start_tick {
+      if target_bend != 8192 && !slot.rpn_emitted {
+        emit_rpn_bend_sensitivity(events, slot.channel)
+        slot.rpn_emitted = true
+      }
+      if slot.active_bend != target_bend {
+        events.push({
+          tick: start_tick,
+          kind: PitchBend(channel=slot.channel, value=target_bend),
+        })
+        slot.active_bend = target_bend
+      }
+      slot.busy_until_tick = end_tick
+      return slot.channel
+    }
+  }
+  // Pass 3: simultaneous polyphonic bend conflict -> allocate an auxiliary chord channel
+  let aux_ch = allocate_melodic_channel(used_channels, channel_cursor)
+  events.push({
+    tick: 0,
+    kind: ProgramChange(channel=aux_ch, program=self.current_program),
+  })
+  let mut rpn_done = false
+  if target_bend != 8192 {
+    emit_rpn_bend_sensitivity(events, aux_ch)
+    rpn_done = true
+  }
+  if self.pedal_down {
+    events.push({
+      tick: start_tick,
+      kind: ControlChange(channel=aux_ch, controller=64, value=127),
+    })
+  }
+  if self.last_cc11 != -1 {
+    events.push({
+      tick: start_tick,
+      kind: ControlChange(channel=aux_ch, controller=11, value=self.last_cc11),
+    })
+  }
+  if target_bend != 8192 {
+    events.push({
+      tick: start_tick,
+      kind: PitchBend(channel=aux_ch, value=target_bend),
+    })
+  }
+  self.slots.push({
+    channel: aux_ch,
+    active_bend: target_bend,
+    busy_until_tick: end_tick,
+    rpn_emitted: rpn_done,
+  })
+  aux_ch
 }
 
 ///|
@@ -316,42 +545,29 @@ fn emit_note_from_rat(
 }
 
 ///|
-fn ensure_pitch_bend(
-  events : Array[MidiEvent],
-  current_bend : Ref[Int32],
-  start_time : Rat,
-  whole_ticks : Int32,
-  channel : Int32,
-  target_bend : Int32,
-) -> Unit {
-  if current_bend.val != target_bend {
-    let tick = start_time.to_ticks(whole_ticks)
-    events.push({ tick, kind: PitchBend(channel~, value=target_bend), })
-    current_bend.val = target_bend
-  }
-}
-
-///|
 fn flush_expired_ties(
   ties : Array[PendingTie],
   notes : Array[MidiNote],
   events : Array[MidiEvent],
-  current_bend : Ref[Int32],
   current_onset : Rat,
   whole_ticks : Int32,
+  active_layer : Int32?,
   flush_all~ : Bool,
 ) -> Unit {
   let kept : Array[PendingTie] = []
   for tie in ties {
-    if flush_all || (!tie.touched && tie.end_time <= current_onset) {
-      ensure_pitch_bend(
-        events,
-        current_bend,
-        tie.start_time,
-        whole_ticks,
-        tie.channel,
-        tie.pitch_bend,
-      )
+    let should_flush = if flush_all {
+      true
+    } else {
+      match active_layer {
+        Some(layer) =>
+          tie.overlay_layer == layer &&
+          !tie.touched &&
+          tie.end_time <= current_onset
+        None => tie.end_time < current_onset
+      }
+    }
+    if should_flush {
       let total_dur = tie.end_time - tie.start_time
       let sound_end = apply_gated_end(tie.start_time, total_dur, tie.tail_gate)
       emit_note_from_rat(
@@ -365,7 +581,9 @@ fn flush_expired_ties(
         tie.velocity,
       )
     } else {
-      tie.touched = false
+      if active_layer == Some(tie.overlay_layer) {
+        tie.touched = false
+      }
       kept.push(tie)
     }
   }
@@ -395,6 +613,7 @@ fn resolve_pitch_and_bend_in_bar(
   middle_c_pitch : Int32,
   temp_oct_cents : Double,
   temp_fifth_cents : Double,
+  tuning_semitones : Double,
   manual_bend_offset : Int32,
   percussion : Bool,
   drum_map : Map[(DiatonicStep, Int32, Int64, Int64), Int32],
@@ -435,6 +654,7 @@ fn resolve_pitch_and_bend_in_bar(
     middle_c_pitch~,
     octave_cents=temp_oct_cents,
     fifth_cents=temp_fifth_cents,
+    tuning_semitones~,
   )
   let bend = (auto_bend + manual_bend_offset).clamp(min=0, max=16383)
   (midi_p, bend)
@@ -443,6 +663,7 @@ fn resolve_pitch_and_bend_in_bar(
 ///|
 fn schedule_or_tie_note(
   spec : NoteSpec,
+  overlay_layer : Int32,
   onset : Rat,
   dur : Rat,
   tail_gate : Rat,
@@ -455,16 +676,18 @@ fn schedule_or_tie_note(
   middle_c_pitch : Int32,
   temp_oct_cents : Double,
   temp_fifth_cents : Double,
+  tuning_semitones : Double,
   manual_bend_offset : Int32,
   percussion : Bool,
   drum_map : Map[(DiatonicStep, Int32, Int64, Int64), Int32],
-  channel : Int32,
+  pool : VoiceChannelPool,
+  used_channels : Map[Int32, Bool],
+  channel_cursor : Ref[Int32],
   velocity : Int32,
   is_tied_out : Bool,
   pending_ties : Array[PendingTie],
   notes : Array[MidiNote],
   events : Array[MidiEvent],
-  current_bend : Ref[Int32],
   whole_ticks : Int32,
 ) -> Unit {
   let mut matched_idx : Int32? = None
@@ -480,6 +703,7 @@ fn schedule_or_tie_note(
           middle_c_pitch,
           temp_oct_cents,
           temp_fifth_cents,
+          tuning_semitones,
           manual_bend_offset,
           percussion,
           drum_map,
@@ -488,7 +712,9 @@ fn schedule_or_tie_note(
     None => None
   }
   for idx, tie in pending_ties {
-    if !tie.touched && tie.end_time == onset && tie.channel == channel {
+    if !tie.touched &&
+      tie.overlay_layer == overlay_layer &&
+      tie.end_time == onset {
       match explicit_resolved {
         Some((ep, eb)) =>
           if tie.midi_pitch == ep && tie.pitch_bend == eb {
@@ -510,17 +736,10 @@ fn schedule_or_tie_note(
       let tie = pending_ties[idx]
       tie.end_time = note_end
       tie.tail_gate = tail_gate
+      pool.extend_channel_busy(tie.channel, note_end.to_ticks(whole_ticks))
       if is_tied_out {
         tie.touched = true
       } else {
-        ensure_pitch_bend(
-          events,
-          current_bend,
-          tie.start_time,
-          whole_ticks,
-          tie.channel,
-          tie.pitch_bend,
-        )
         let total_dur = tie.end_time - tie.start_time
         let sound_end = apply_gated_end(
           tie.start_time,
@@ -553,20 +772,34 @@ fn schedule_or_tie_note(
             middle_c_pitch,
             temp_oct_cents,
             temp_fifth_cents,
+            tuning_semitones,
             manual_bend_offset,
             percussion,
             drum_map,
           )
       }
+      let start_tick = onset.to_ticks(whole_ticks)
+      let sound_end = apply_gated_end(onset, dur, tail_gate)
+      let end_tick_est = if is_tied_out {
+        note_end.to_ticks(whole_ticks)
+      } else {
+        let raw_et = sound_end.to_ticks(whole_ticks)
+        if raw_et <= start_tick {
+          start_tick + 1
+        } else {
+          raw_et
+        }
+      }
+      let note_ch = pool.acquire_for_bend(
+        bend, start_tick, end_tick_est, percussion, pending_ties, events, used_channels,
+        channel_cursor,
+      )
       let c_shift = middle_c_pitch - 60
       if !percussion &&
         expand_ornaments &&
         ornament is Some(orn) &&
         !(orn is Arpeggio) &&
         !is_tied_out {
-        ensure_pitch_bend(
-          events, current_bend, onset, whole_ticks, channel, bend,
-        )
         let upper_pitch = diatonic_neighbor_pitch(
           spec.pitch,
           1,
@@ -582,11 +815,12 @@ fn schedule_or_tie_note(
           transpose + c_shift,
         )
         emit_ornamented_note(
-          orn, midi_pitch, upper_pitch, lower_pitch, onset, dur, tail_gate, channel,
+          orn, midi_pitch, upper_pitch, lower_pitch, onset, dur, tail_gate, note_ch,
           velocity, notes, events, whole_ticks,
         )
       } else if is_tied_out {
         pending_ties.push({
+          overlay_layer,
           step: spec.pitch.step,
           octave: spec.pitch.octave,
           midi_pitch,
@@ -594,17 +828,13 @@ fn schedule_or_tie_note(
           start_time: onset,
           end_time: note_end,
           tail_gate,
-          channel,
+          channel: note_ch,
           velocity,
           touched: true,
         })
       } else {
-        ensure_pitch_bend(
-          events, current_bend, onset, whole_ticks, channel, bend,
-        )
-        let sound_end = apply_gated_end(onset, dur, tail_gate)
         emit_note_from_rat(
-          notes, events, onset, sound_end, whole_ticks, channel, midi_pitch, velocity,
+          notes, events, onset, sound_end, whole_ticks, note_ch, midi_pitch, velocity,
         )
       }
     }
@@ -765,6 +995,145 @@ fn interpolate_hairpin_velocity(span : HairpinSpan, now : Rat) -> Int32 {
 }
 
 ///|
+priv struct TempoRampSpan {
+  start_time : Rat
+  end_time : Rat
+  start_us : Int32
+  end_us : Int32
+}
+
+///|
+fn scan_tempo_ramp_span(
+  elements : ArrayView[VoiceElement],
+  from_idx : Int32,
+  start_time : Rat,
+  start_us : Int32,
+  is_rit : Bool,
+  init_meter : Meter,
+  init_unit : Rat,
+) -> TempoRampSpan {
+  let mut dur_sum = Rat::zero()
+  let mut meter = init_meter
+  let mut unit_length = init_unit
+  let mut tuplet_rem = 0
+  let mut tuplet_fac = Rat::one()
+  let mut next_broken : Rat? = None
+  let mut consumed = -1
+  let default_end_us = if is_rit {
+    (start_us * 138 / 100).clamp(min=1, max=0xFF_FFFF)
+  } else {
+    (start_us * 74 / 100).clamp(min=1, max=0xFF_FFFF)
+  }
+  let mut end_us = default_end_us
+  let mut j = from_idx
+  while j < elements.length() {
+    if j == consumed {
+      j += 1
+      continue
+    }
+    match elements[j] {
+      Field(Tempo(target_q)) => {
+        end_us = target_q.microseconds_per_quarter()
+        break
+      }
+      TempoChange(_) => break
+      Field(Meter(m)) => meter = m
+      Field(UnitLength(l)) => unit_length = l
+      Tuplet(spec) => {
+        let p = if spec.p <= 0 { 3 } else { spec.p }
+        let q = spec.q.unwrap_or(default_tuplet_q(p, meter))
+        let r = spec.r.unwrap_or(p)
+        tuplet_rem = if r <= 0 { p } else { r }
+        tuplet_fac = Rat::from_ints(q, p)
+      }
+      Rest(duration~, multi_measure~) => {
+        let d = if multi_measure {
+          duration * meter.measure_length()
+        } else {
+          let mut scale = unit_length
+          if tuplet_rem > 0 {
+            scale = scale * tuplet_fac
+            tuplet_rem -= 1
+          }
+          if next_broken is Some(bf) {
+            scale = scale * bf
+            next_broken = None
+          } else if peek_following_broken_rhythm(elements, j + 1)
+            is Some((b_idx, dir, dots)) {
+            let (lf, rf) = broken_rhythm_factors(dir, dots)
+            scale = scale * lf
+            next_broken = Some(rf)
+            consumed = b_idx
+          }
+          duration * scale
+        }
+        dur_sum = dur_sum + d
+      }
+      Note(n) => {
+        let mut scale = unit_length
+        if tuplet_rem > 0 {
+          scale = scale * tuplet_fac
+          tuplet_rem -= 1
+        }
+        if next_broken is Some(bf) {
+          scale = scale * bf
+          next_broken = None
+        } else if peek_following_broken_rhythm(elements, j + 1)
+          is Some((b_idx, dir, dots)) {
+          let (lf, rf) = broken_rhythm_factors(dir, dots)
+          scale = scale * lf
+          next_broken = Some(rf)
+          consumed = b_idx
+        }
+        dur_sum = dur_sum + n.duration * scale
+      }
+      Chord(c) => {
+        let mut scale = unit_length * c.duration
+        if tuplet_rem > 0 {
+          scale = scale * tuplet_fac
+          tuplet_rem -= 1
+        }
+        if next_broken is Some(bf) {
+          scale = scale * bf
+          next_broken = None
+        } else if peek_following_broken_rhythm(elements, j + 1)
+          is Some((b_idx, dir, dots)) {
+          let (lf, rf) = broken_rhythm_factors(dir, dots)
+          scale = scale * lf
+          next_broken = Some(rf)
+          consumed = b_idx
+        }
+        dur_sum = dur_sum + c.notes[0].duration * scale
+      }
+      _ => ()
+    }
+    j += 1
+  }
+  let safe_dur = if dur_sum.is_positive() {
+    dur_sum
+  } else {
+    Rat::from_ints(1, 2)
+  }
+  { start_time, end_time: start_time + safe_dur, start_us, end_us, }
+}
+
+///|
+fn interpolate_tempo_us(span : TempoRampSpan, now : Rat) -> Int32 {
+  if now <= span.start_time {
+    return span.start_us
+  }
+  if now >= span.end_time {
+    return span.end_us
+  }
+  let elapsed = now - span.start_time
+  let total = span.end_time - span.start_time
+  let frac = elapsed / total
+  let delta = (span.end_us - span.start_us).to_int64()
+  let interp = span.start_us.to_int64() + delta * frac.num / frac.den
+  interp.to_int().clamp(min=1, max=0xFF_FFFF)
+}
+
+///|
 fn allocate_melodic_channel(
   used : Map[Int32, Bool],
   cursor : Ref[Int32],
@@ -797,12 +1166,25 @@ pub fn compile_tune_to_midi(
   gchord_program~ : Int32 = 0,
   beat_stress~ : Bool = true,
   normal_gate_percent~ : Int32 = 92,
+  tuning_hz~ : Double = 440.0,
 ) -> MidiFile raise AbcError {
   if ticks_per_quarter <= 0 || ticks_per_quarter > 32767 {
     raise CompileError(
       message="ticks_per_quarter must be in 1..32767, got \{ticks_per_quarter}",
     )
   }
+  let tuning_semitones = if tuning_hz > 20.0 &&
+    (tuning_hz - 440.0).abs() > 1.0e-6 {
+    12.0 * @math.ln(tuning_hz / 440.0) / @math.ln(2.0)
+  } else {
+    0.0
+  }
+  let tuning_semi_round = tuning_semitones.round().to_int()
+  let tuning_bend_rem = tuning_semitones - tuning_semi_round.to_double()
+  let tuning_acc_bend = (8192.0 + tuning_bend_rem * 4096.0)
+    .round()
+    .to_int()
+    .clamp(min=0, max=16383)
   let whole_ticks = ticks_per_quarter * 4
   let conductor_events : Array[MidiEvent] = []
   conductor_events.push({ tick: 0, kind: TrackName(tune.title()), })
@@ -962,6 +1344,7 @@ pub fn compile_tune_to_midi(
     let mut overlay_anchor = Rat::zero()
     let mut overlay_anchor_bar_pos = init_anacrusis
     let mut overlay_max_time = Rat::zero()
+    let mut overlay_layer = 0
 
     let bar_accidentals : Map[(DiatonicStep, Int32), Int32] = Map([])
     let bar_micro_alts : Map[(DiatonicStep, Int32), Rat] = Map([])
@@ -970,8 +1353,10 @@ pub fn compile_tune_to_midi(
     let pending_articulations : Array[Articulation] = []
     let mut pending_ornament : Ornament? = None
     let mut hairpin_span : HairpinSpan? = None
-    let mut last_cc11 : Int32 = -1
-    let current_bend : Ref[Int32] = Ref(8192)
+    let mut active_us_per_quarter = active_tempo.microseconds_per_quarter()
+    let mut saved_a_tempo_us = active_us_per_quarter
+    let mut tempo_ramp : TempoRampSpan? = None
+    let pool = VoiceChannelPool::new(channel, init_program)
     let mut slur_depth = 0
     let mut tuplet_remaining = 0
     let mut tuplet_factor = Rat::one()
@@ -989,6 +1374,7 @@ pub fn compile_tune_to_midi(
           }
           time_whole = overlay_anchor
           bar_pos = overlay_anchor_bar_pos
+          overlay_layer += 1
           bar_accidentals.clear()
           bar_micro_alts.clear()
         }
@@ -996,6 +1382,15 @@ pub fn compile_tune_to_midi(
           if overlay_max_time > time_whole {
             time_whole = overlay_max_time
           }
+          flush_expired_ties(
+            pending_ties,
+            notes,
+            events,
+            time_whole,
+            whole_ticks,
+            None,
+            flush_all=false,
+          )
           bar_accidentals.clear()
           bar_micro_alts.clear()
           bar_pos = Rat::zero()
@@ -1009,6 +1404,7 @@ pub fn compile_tune_to_midi(
           overlay_anchor = time_whole
           overlay_anchor_bar_pos = Rat::zero()
           overlay_max_time = time_whole
+          overlay_layer = 0
         }
         RepeatStart
         | RepeatEnd
@@ -1021,14 +1417,8 @@ pub fn compile_tune_to_midi(
         OrnamentMark(orn) => pending_ornament = Some(orn)
         Pedal(down) => {
           let tick = time_whole.to_ticks(whole_ticks)
-          events.push({
-            tick,
-            kind: ControlChange(
-              channel~,
-              controller=64,
-              value=if down { 127 } else { 0 },
-            ),
-          })
+          pool.pedal_down = down
+          pool.broadcast_cc(events, tick, 64, if down { 127 } else { 0 })
         }
         Hairpin(hk) =>
           match hk {
@@ -1063,6 +1453,44 @@ pub fn compile_tune_to_midi(
               hairpin_span = None
             }
           }
+        TempoChange(tc) =>
+          match tc {
+            Ritardando =>
+              tempo_ramp = Some(
+                scan_tempo_ramp_span(
+                  expanded,
+                  idx + 1,
+                  time_whole,
+                  active_us_per_quarter,
+                  true,
+                  meter,
+                  unit_length,
+                ),
+              )
+            Accelerando =>
+              tempo_ramp = Some(
+                scan_tempo_ramp_span(
+                  expanded,
+                  idx + 1,
+                  time_whole,
+                  active_us_per_quarter,
+                  false,
+                  meter,
+                  unit_length,
+                ),
+              )
+            ATempo => {
+              tempo_ramp = None
+              active_us_per_quarter = saved_a_tempo_us
+              if is_primary_voice {
+                let tick = time_whole.to_ticks(whole_ticks)
+                conductor_events.push({
+                  tick,
+                  kind: Tempo(active_us_per_quarter),
+                })
+              }
+            }
+          }
         LyricSyllable(syl) => {
           let tick = time_whole.to_ticks(whole_ticks)
           lyrics.push({ tick, text: syl, })
@@ -1080,7 +1508,8 @@ pub fn compile_tune_to_midi(
             let total_tr = key_transpose +
               voice_transpose +
               global_transpose +
-              (active_middle_c - 60)
+              (active_middle_c - 60) +
+              tuning_semi_round
             let anchor = if gchord_bars <= 1 {
               current_bar_start
             } else {
@@ -1186,24 +1615,27 @@ pub fn compile_tune_to_midi(
             UnitLength(new_unit) => unit_length = new_unit
             Tempo(new_tempo) => {
               active_tempo = new_tempo
+              tempo_ramp = None
+              active_us_per_quarter = new_tempo.microseconds_per_quarter()
+              saved_a_tempo_us = active_us_per_quarter
               if is_primary_voice {
                 conductor_events.push({
                   tick,
-                  kind: Tempo(new_tempo.microseconds_per_quarter()),
+                  kind: Tempo(active_us_per_quarter),
                 })
               }
             }
             MidiProgram(prog) => {
               current_program = prog.clamp(min=0, max=127)
               if !is_percussion {
-                events.push({
-                  tick,
-                  kind: ProgramChange(channel~, program=current_program),
-                })
+                pool.broadcast_program(events, tick, current_program)
+              } else {
+                pool.current_program = current_program
               }
             }
             MidiChannel(ch) => {
               channel = ch.clamp(min=0, max=15)
+              pool.slots[0].channel = channel
               if channel == 9 {
                 is_percussion = true
               }
@@ -1271,11 +1703,7 @@ pub fn compile_tune_to_midi(
             MidiVelocity(vel) => velocity = vel.clamp(min=1, max=127)
             MidiControl(target~, controller~, value~) =>
               match target {
-                Voice =>
-                  events.push({
-                    tick,
-                    kind: ControlChange(channel~, controller~, value~),
-                  })
+                Voice => pool.broadcast_cc(events, tick, controller, value)
                 Bass =>
                   gchord_controls.push({
                     tick,
@@ -1295,9 +1723,15 @@ pub fn compile_tune_to_midi(
               match target {
                 Voice => {
                   manual_bend_offset = value - 8192
-                  ensure_pitch_bend(
-                    events, current_bend, time_whole, whole_ticks, channel, value,
-                  )
+                  let pch = pool.primary_channel()
+                  if value != 8192 && !pool.slots[0].rpn_emitted {
+                    emit_rpn_bend_sensitivity(events, pch)
+                    pool.slots[0].rpn_emitted = true
+                  }
+                  if pool.slots[0].active_bend != value {
+                    events.push({ tick, kind: PitchBend(channel=pch, value~), })
+                    pool.slots[0].active_bend = value
+                  }
                 }
                 Bass =>
                   gchord_controls.push({
@@ -1316,19 +1750,10 @@ pub fn compile_tune_to_midi(
               }
             MidiPortamento(p_time) =>
               if p_time > 0 {
-                events.push({
-                  tick,
-                  kind: ControlChange(channel~, controller=65, value=127),
-                })
-                events.push({
-                  tick,
-                  kind: ControlChange(channel~, controller=5, value=p_time),
-                })
+                pool.broadcast_cc(events, tick, 65, 127)
+                pool.broadcast_cc(events, tick, 5, p_time)
               } else {
-                events.push({
-                  tick,
-                  kind: ControlChange(channel~, controller=65, value=0),
-                })
+                pool.broadcast_cc(events, tick, 65, 0)
               }
             MidiDrumMap(pitch~, midi_note~) =>
               drum_map[drum_map_key(pitch)] = midi_note.clamp(min=0, max=127)
@@ -1336,6 +1761,7 @@ pub fn compile_tune_to_midi(
               is_percussion = pm
               if pm {
                 channel = 9
+                pool.slots[0].channel = 9
                 gchord_enabled = false
               }
             }
@@ -1503,9 +1929,9 @@ pub fn compile_tune_to_midi(
             pending_ties,
             notes,
             events,
-            current_bend,
             time_whole,
             whole_ticks,
+            Some(overlay_layer),
             flush_all=false,
           )
           pending_grace = []
@@ -1577,24 +2003,18 @@ pub fn compile_tune_to_midi(
             Some(sp) => {
               let hv = interpolate_hairpin_velocity(sp, time_whole)
               let cc11 = (40 + hv * 87 / 127).clamp(min=1, max=127)
-              if cc11 != last_cc11 {
+              if cc11 != pool.last_cc11 {
                 let tick = main_onset.to_ticks(whole_ticks)
-                events.push({
-                  tick,
-                  kind: ControlChange(channel~, controller=11, value=cc11),
-                })
-                last_cc11 = cc11
+                pool.broadcast_cc(events, tick, 11, cc11)
+                pool.last_cc11 = cc11
               }
               hv
             }
             None => {
-              if last_cc11 != -1 && last_cc11 != 100 {
+              if pool.last_cc11 != -1 && pool.last_cc11 != 100 {
                 let tick = main_onset.to_ticks(whole_ticks)
-                events.push({
-                  tick,
-                  kind: ControlChange(channel~, controller=11, value=100),
-                })
-                last_cc11 = 100
+                pool.broadcast_cc(events, tick, 11, 100)
+                pool.last_cc11 = 100
               }
               velocity
             }
@@ -1615,10 +2035,21 @@ pub fn compile_tune_to_midi(
             normal_gate_percent=gate_percent,
           )
 
+          if is_primary_voice && tempo_ramp is Some(tr_sp) {
+            let interp_us = interpolate_tempo_us(tr_sp, time_whole)
+            if interp_us != active_us_per_quarter {
+              active_us_per_quarter = interp_us
+              conductor_events.push({
+                tick: time_whole.to_ticks(whole_ticks),
+                kind: Tempo(interp_us),
+              })
+            }
+          }
+
           if is_primary_voice &&
             has_fermata_mark(pending_articulations) &&
             full_dur.is_positive() {
-            let base_us = active_tempo.microseconds_per_quarter()
+            let base_us = active_us_per_quarter
             let held_us = if fermata_fixed {
               let ratio = (full_dur + unit_length) / full_dur
               ((base_us.to_int64() * ratio.num + ratio.den / 2L) / ratio.den)
@@ -1658,11 +2089,19 @@ pub fn compile_tune_to_midi(
             for gp in pending_grace {
               let (g_pitch, g_bend) = resolve_pitch_and_bend_in_bar(
                 gp, key, bar_accidentals, bar_micro_alts, total_transpose, active_middle_c,
-                temp_oct_cents, temp_fifth_cents, manual_bend_offset, is_percussion,
-                drum_map,
+                temp_oct_cents, temp_fifth_cents, tuning_semitones, manual_bend_offset,
+                is_percussion, drum_map,
               )
-              ensure_pitch_bend(
-                events, current_bend, main_onset, whole_ticks, channel, g_bend,
+              let gs_tick = main_onset.to_ticks(whole_ticks)
+              let ge_tick_raw = (main_onset + g_dur).to_ticks(whole_ticks)
+              let ge_tick = if ge_tick_raw <= gs_tick {
+                gs_tick + 1
+              } else {
+                ge_tick_raw
+              }
+              let g_ch = pool.acquire_for_bend(
+                g_bend, gs_tick, ge_tick, is_percussion, pending_ties, events, used_channels,
+                channel_cursor,
               )
               emit_note_from_rat(
                 notes,
@@ -1670,7 +2109,7 @@ pub fn compile_tune_to_midi(
                 main_onset,
                 main_onset + g_dur,
                 whole_ticks,
-                channel,
+                g_ch,
                 g_pitch,
                 g_vel,
               )
@@ -1686,6 +2125,7 @@ pub fn compile_tune_to_midi(
 
           schedule_or_tie_note(
             note_spec,
+            overlay_layer,
             main_onset,
             main_dur,
             tail_gate,
@@ -1698,25 +2138,27 @@ pub fn compile_tune_to_midi(
             active_middle_c,
             temp_oct_cents,
             temp_fifth_cents,
+            tuning_semitones,
             manual_bend_offset,
             is_percussion,
             drum_map,
-            channel,
+            pool,
+            used_channels,
+            channel_cursor,
             note_vel,
             note_spec.tied,
             pending_ties,
             notes,
             events,
-            current_bend,
             whole_ticks,
           )
           flush_expired_ties(
             pending_ties,
             notes,
             events,
-            current_bend,
             main_onset,
             whole_ticks,
+            Some(overlay_layer),
             flush_all=false,
           )
           time_whole = time_whole + full_dur
@@ -1768,13 +2210,10 @@ pub fn compile_tune_to_midi(
             Some(sp) => {
               let hv = interpolate_hairpin_velocity(sp, time_whole)
               let cc11 = (40 + hv * 87 / 127).clamp(min=1, max=127)
-              if cc11 != last_cc11 {
+              if cc11 != pool.last_cc11 {
                 let tick = main_onset.to_ticks(whole_ticks)
-                events.push({
-                  tick,
-                  kind: ControlChange(channel~, controller=11, value=cc11),
-                })
-                last_cc11 = cc11
+                pool.broadcast_cc(events, tick, 11, cc11)
+                pool.last_cc11 = cc11
               }
               hv
             }
@@ -1796,10 +2235,21 @@ pub fn compile_tune_to_midi(
             normal_gate_percent=gate_percent,
           )
 
+          if is_primary_voice && tempo_ramp is Some(tr_sp) {
+            let interp_us = interpolate_tempo_us(tr_sp, time_whole)
+            if interp_us != active_us_per_quarter {
+              active_us_per_quarter = interp_us
+              conductor_events.push({
+                tick: time_whole.to_ticks(whole_ticks),
+                kind: Tempo(interp_us),
+              })
+            }
+          }
+
           if is_primary_voice &&
             has_fermata_mark(pending_articulations) &&
             advance_dur.is_positive() {
-            let base_us = active_tempo.microseconds_per_quarter()
+            let base_us = active_us_per_quarter
             let held_us = if fermata_fixed {
               let ratio = (advance_dur + unit_length) / advance_dur
               ((base_us.to_int64() * ratio.num + ratio.den / 2L) / ratio.den)
@@ -1839,11 +2289,19 @@ pub fn compile_tune_to_midi(
             for gp in pending_grace {
               let (g_pitch, g_bend) = resolve_pitch_and_bend_in_bar(
                 gp, key, bar_accidentals, bar_micro_alts, total_transpose, active_middle_c,
-                temp_oct_cents, temp_fifth_cents, manual_bend_offset, is_percussion,
-                drum_map,
+                temp_oct_cents, temp_fifth_cents, tuning_semitones, manual_bend_offset,
+                is_percussion, drum_map,
               )
-              ensure_pitch_bend(
-                events, current_bend, main_onset, whole_ticks, channel, g_bend,
+              let gs_tick = main_onset.to_ticks(whole_ticks)
+              let ge_tick_raw = (main_onset + g_dur).to_ticks(whole_ticks)
+              let ge_tick = if ge_tick_raw <= gs_tick {
+                gs_tick + 1
+              } else {
+                ge_tick_raw
+              }
+              let g_ch = pool.acquire_for_bend(
+                g_bend, gs_tick, ge_tick, is_percussion, pending_ties, events, used_channels,
+                channel_cursor,
               )
               emit_note_from_rat(
                 notes,
@@ -1851,7 +2309,7 @@ pub fn compile_tune_to_midi(
                 main_onset,
                 main_onset + g_dur,
                 whole_ticks,
-                channel,
+                g_ch,
                 g_pitch,
                 g_vel,
               )
@@ -1909,6 +2367,7 @@ pub fn compile_tune_to_midi(
               let tied_out = chord_spec.tied || n.tied
               schedule_or_tie_note(
                 n,
+                overlay_layer,
                 n_onset,
                 n_dur,
                 tail_gate,
@@ -1921,16 +2380,18 @@ pub fn compile_tune_to_midi(
                 active_middle_c,
                 temp_oct_cents,
                 temp_fifth_cents,
+                tuning_semitones,
                 manual_bend_offset,
                 is_percussion,
                 drum_map,
-                channel,
+                pool,
+                used_channels,
+                channel_cursor,
                 chord_vel,
                 tied_out,
                 pending_ties,
                 notes,
                 events,
-                current_bend,
                 whole_ticks,
               )
             }
@@ -1949,11 +2410,11 @@ pub fn compile_tune_to_midi(
                 None
               }
               schedule_or_tie_note(
-                n, main_onset, n_dur, tail_gate, orn_for_n, expand_ornaments, key,
-                bar_accidentals, bar_micro_alts, total_transpose, active_middle_c,
-                temp_oct_cents, temp_fifth_cents, manual_bend_offset, is_percussion,
-                drum_map, channel, chord_vel, tied_out, pending_ties, notes, events,
-                current_bend, whole_ticks,
+                n, overlay_layer, main_onset, n_dur, tail_gate, orn_for_n, expand_ornaments,
+                key, bar_accidentals, bar_micro_alts, total_transpose, active_middle_c,
+                temp_oct_cents, temp_fifth_cents, tuning_semitones, manual_bend_offset,
+                is_percussion, drum_map, pool, used_channels, channel_cursor, chord_vel,
+                tied_out, pending_ties, notes, events, whole_ticks,
               )
             }
           }
@@ -1961,9 +2422,9 @@ pub fn compile_tune_to_midi(
             pending_ties,
             notes,
             events,
-            current_bend,
             main_onset,
             whole_ticks,
+            Some(overlay_layer),
             flush_all=false,
           )
           time_whole = time_whole + advance_dur
@@ -1979,16 +2440,12 @@ pub fn compile_tune_to_midi(
       pending_ties,
       notes,
       events,
-      current_bend,
       time_whole,
       whole_ticks,
+      None,
       flush_all=true,
     )
-    if current_bend.val != 8192 {
-      ensure_pitch_bend(
-        events, current_bend, time_whole, whole_ticks, channel, 8192,
-      )
-    }
+    pool.reset_all_bends(events, time_whole.to_ticks(whole_ticks))
 
     // When `&` voice overlay was used, sort `notes` and `lyrics` chronologically
     notes.sort_by((a, b) => {
@@ -2018,7 +2475,7 @@ pub fn compile_tune_to_midi(
       gchord_segments.length() > 0 {
       pending_gchord_tracks = synthesize_gchord_tracks(
         gchord_segments, gchord_controls, time_whole, used_channels, channel_cursor,
-        whole_ticks,
+        whole_ticks, tuning_acc_bend,
       )
     }
     if pending_drum_track is None && drum_segments.length() > 0 {
@@ -2028,7 +2485,7 @@ pub fn compile_tune_to_midi(
     }
     if pending_drone_track is None && drone_segments.length() > 0 {
       pending_drone_track = synthesize_drone_track(
-        drone_segments, time_whole, used_channels, channel_cursor, whole_ticks,
+        drone_segments, time_whole, used_channels, channel_cursor, whole_ticks, tuning_acc_bend,
       )
     }
   }

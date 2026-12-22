@@ -189,57 +189,143 @@ pub fn expand_voice_structure(
 }
 
 ///|
-/// Validate every voice of `tune` for measure-duration alignment against active `M:` meters
-/// (accounting for tuplets, broken rhythms, multi-measure rests, `&` voice overlays, and
-/// opening/closing pickup bars), returning all parse + lint warnings.
+/// Format a line/column diagnostic against `source` with a numbered source snippet
+/// and a `^` caret pointing to `col`.
+pub fn format_abc_diagnostic(
+  source : String,
+  line : Int32,
+  col : Int32,
+  header : String,
+) -> String {
+  if line <= 0 {
+    return header
+  }
+  let lines = normalize_abc_source(source)
+  guard lines.get(line - 1) is Some(src_line) else { return header }
+  let line_label = "\{line}"
+  let pad_sb = StringBuilder()
+  for _ in 0..<line_label.length() {
+    pad_sb.write_char(' ')
+  }
+  let gutter_pad = pad_sb.to_string()
+  let caret_sb = StringBuilder()
+  let safe_col = if col > 1 { col - 1 } else { 0 }
+  for _ in 0..<safe_col {
+    caret_sb.write_char(' ')
+  }
+  caret_sb.write_char('^')
+  "\{header}\n  \{line_label} | \{src_line}\n  \{gutter_pad} | \{caret_sb.to_string()}"
+}
+
+///|
+fn lint_resolve_semitone(
+  pitch : PitchSpec,
+  key : KeySignature,
+  bar_alts : Map[(DiatonicStep, Int32), Int32],
+) -> Int32 {
+  let alt = match pitch.accidental {
+    Some(a) => {
+      let s = a.semitones()
+      bar_alts[(pitch.step, pitch.octave)] = s
+      s
+    }
+    None =>
+      bar_alts
+      .get((pitch.step, pitch.octave))
+      .unwrap_or(key.alteration_for(pitch.step))
+  }
+  compute_midi_pitch(pitch.step, pitch.octave, alt)
+}
+
+///|
+/// Validate every voice of `tune` for:
+/// - measure-duration alignment against active `M:` meters with exact `(line, col)` source spans,
+/// - cross-voice barline cumulative-duration synchronization across multi-voice scores,
+/// - mismatched or dangling ties (`C2- D2`, `C2- z2`), and unclosed slurs `(` / unmatched `)`.
 pub fn lint_tune(tune : AbcTune) -> Array[AbcWarning] {
   let warnings : Array[AbcWarning] = []
   for w in tune.warnings {
     warnings.push(w)
   }
 
+  let voice_bar_checkpoints : Array[(String, Array[(Int32, Rat, SourceSpan)])] = []
+  let flagged_bars : Map[(String, Int32), Bool] = Map([])
+
   for voice in tune.voices {
+    let mut key = tune.key
     let mut meter = tune.meter
     let mut unit_length = tune.unit_length
     let mut bar_number = 1
     let mut bar_dur = Rat::zero()
     let mut max_overlay_dur = Rat::zero()
+    let mut cumulative_dur = Rat::zero()
     let mut has_music_in_bar = false
+    let mut bar_start_span : SourceSpan = { line: 1, col: 1, }
     let mut is_first_music_bar = true
     let mut pickup_dur : Rat? = None
     let mut tuplet_rem = 0
     let mut tuplet_fac = Rat::one()
     let mut next_broken : Rat? = None
     let mut consumed_idx = -1
+    let mut cur_layer = 0
+
+    let bar_alts : Map[(DiatonicStep, Int32), Int32] = Map([])
+    let open_ties : Map[Int32, (DiatonicStep, Int32, Int32, SourceSpan)] = Map([])
+    let slur_stack : Array[SourceSpan] = []
+    let checkpoints : Array[(Int32, Rat, SourceSpan)] = []
 
     let elems = voice.elements
+    let spans = voice.spans
     for idx, elem in elems {
       if idx == consumed_idx {
         continue
       }
+      let sp = spans.get(idx).unwrap_or({ line: 1, col: 1, })
       match elem {
+        SlurStart => slur_stack.push(sp)
+        SlurEnd =>
+          if slur_stack.length() > 0 {
+            ignore(slur_stack.pop())
+          } else {
+            warnings.push({
+              line: sp.line,
+              col: sp.col,
+              voice_id: Some(voice.def.id),
+              bar_number: Some(bar_number),
+              message: "Unmatched closing slur ')'",
+            })
+          }
+        Ending(_) | Field(PartLabel(_)) => open_ties.clear()
+        Field(Key(new_k, ..)) => {
+          key = new_k
+          bar_alts.clear()
+        }
         VoiceOverlay => {
           if bar_dur > max_overlay_dur {
             max_overlay_dur = bar_dur
           }
           bar_dur = Rat::zero()
+          cur_layer += 1
+          bar_alts.clear()
         }
-        BarLine =>
+        BarLine => {
+          bar_alts.clear()
+          cur_layer = 0
           if has_music_in_bar {
             let eff = if max_overlay_dur > bar_dur {
               max_overlay_dur
             } else {
               bar_dur
             }
+            cumulative_dur = cumulative_dur + eff
+            checkpoints.push((bar_number, cumulative_dur, bar_start_span))
             if !meter.is_free {
               let expected = meter.measure_length()
               if is_first_music_bar && eff < expected {
                 pickup_dur = Some(eff)
               } else if eff != expected {
-                // Allow exact integer multiples caused by multi-measure rests `Z`
                 let ratio = eff / expected
                 let is_multi_bar = ratio.den == 1L && ratio.num >= 1L
-                // Check if this is the final bar complementing the opening pickup bar
                 let mut has_later_music = false
                 for k in (idx + 1)..<elems.length() {
                   if elems[k] is (Note(_) | Chord(_) | Rest(..)) {
@@ -252,9 +338,10 @@ pub fn lint_tune(tune : AbcTune) -> Array[AbcWarning] {
                   None => false
                 }
                 if !is_multi_bar && !complements_pickup {
+                  flagged_bars[(voice.def.id, bar_number)] = true
                   warnings.push({
-                    line: 0,
-                    col: 0,
+                    line: bar_start_span.line,
+                    col: bar_start_span.col,
                     voice_id: Some(voice.def.id),
                     bar_number: Some(bar_number),
                     message: "Bar \{bar_number} duration is \{eff}, expected \{expected} (M:\{meter.num}/\{meter.den})",
@@ -268,11 +355,13 @@ pub fn lint_tune(tune : AbcTune) -> Array[AbcWarning] {
             has_music_in_bar = false
             is_first_music_bar = false
           }
+        }
         Field(Meter(new_m)) => {
           meter = new_m
           bar_dur = Rat::zero()
           max_overlay_dur = Rat::zero()
           has_music_in_bar = false
+          cur_layer = 0
         }
         Field(UnitLength(new_l)) => unit_length = new_l
         Tuplet(spec) => {
@@ -283,7 +372,20 @@ pub fn lint_tune(tune : AbcTune) -> Array[AbcWarning] {
           tuplet_fac = Rat::from_ints(q, p)
         }
         Rest(duration~, multi_measure~) => {
-          has_music_in_bar = true
+          if !has_music_in_bar {
+            bar_start_span = sp
+            has_music_in_bar = true
+          }
+          if open_ties.get(cur_layer) is Some((_, _, _, t_sp)) {
+            open_ties.remove(cur_layer)
+            warnings.push({
+              line: t_sp.line,
+              col: t_sp.col,
+              voice_id: Some(voice.def.id),
+              bar_number: Some(bar_number),
+              message: "Tie '-' cannot connect a note to a rest",
+            })
+          }
           let d = if multi_measure {
             duration * meter.measure_length()
           } else {
@@ -307,7 +409,29 @@ pub fn lint_tune(tune : AbcTune) -> Array[AbcWarning] {
           bar_dur = bar_dur + d
         }
         Note(n) => {
-          has_music_in_bar = true
+          if !has_music_in_bar {
+            bar_start_span = sp
+            has_music_in_bar = true
+          }
+          let cur_semi = lint_resolve_semitone(n.pitch, key, bar_alts)
+          if open_ties.get(cur_layer) is Some((t_step, t_oct, t_semi, t_sp)) {
+            open_ties.remove(cur_layer)
+            let same_written = n.pitch.accidental is None &&
+              n.pitch.step == t_step &&
+              n.pitch.octave == t_oct
+            if !same_written && cur_semi != t_semi {
+              warnings.push({
+                line: t_sp.line,
+                col: t_sp.col,
+                voice_id: Some(voice.def.id),
+                bar_number: Some(bar_number),
+                message: "Mismatched tie '-': tied notes have different pitches (use '(...)' for a slur)",
+              })
+            }
+          }
+          if n.tied {
+            open_ties[cur_layer] = (n.pitch.step, n.pitch.octave, cur_semi, sp)
+          }
           let mut scale = unit_length
           if tuplet_rem > 0 {
             scale = scale * tuplet_fac
@@ -326,7 +450,20 @@ pub fn lint_tune(tune : AbcTune) -> Array[AbcWarning] {
           bar_dur = bar_dur + n.duration * scale
         }
         Chord(c) => {
-          has_music_in_bar = true
+          if !has_music_in_bar {
+            bar_start_span = sp
+            has_music_in_bar = true
+          }
+          open_ties.remove(cur_layer)
+          for cn in c.notes {
+            ignore(lint_resolve_semitone(cn.pitch, key, bar_alts))
+          }
+          if (c.tied || c.notes.iter().any(cn => cn.tied)) &&
+            c.notes.length() == 1 {
+            let cn = c.notes[0]
+            let s = lint_resolve_semitone(cn.pitch, key, bar_alts)
+            open_ties[cur_layer] = (cn.pitch.step, cn.pitch.octave, s, sp)
+          }
           let mut scale = unit_length * c.duration
           if tuplet_rem > 0 {
             scale = scale * tuplet_fac
@@ -347,6 +484,48 @@ pub fn lint_tune(tune : AbcTune) -> Array[AbcWarning] {
         _ => ()
       }
     }
+
+    for open_sp in slur_stack {
+      warnings.push({
+        line: open_sp.line,
+        col: open_sp.col,
+        voice_id: Some(voice.def.id),
+        bar_number: None,
+        message: "Unclosed slur '('",
+      })
+    }
+    voice_bar_checkpoints.push((voice.def.id, checkpoints))
   }
+
+  // Cross-voice barline synchronization check against primary voice
+  if voice_bar_checkpoints.length() > 1 {
+    let (v0_id, v0_bars) = voice_bar_checkpoints[0]
+    for k in 1..<voice_bar_checkpoints.length() {
+      let (vk_id, vk_bars) = voice_bar_checkpoints[k]
+      let limit = if v0_bars.length() < vk_bars.length() {
+        v0_bars.length()
+      } else {
+        vk_bars.length()
+      }
+      for b in 0..<limit {
+        let (bar_no, t0, _) = v0_bars[b]
+        let (vk_bar_no, tk, vk_sp) = vk_bars[b]
+        if t0 != tk {
+          if !flagged_bars.contains((vk_id, vk_bar_no)) &&
+            !flagged_bars.contains((v0_id, bar_no)) {
+            warnings.push({
+              line: vk_sp.line,
+              col: vk_sp.col,
+              voice_id: Some(vk_id),
+              bar_number: Some(vk_bar_no),
+              message: "Cross-voice bar desync: V:\{vk_id} reaches end of bar \{vk_bar_no} at \{tk}, while V:\{v0_id} is at \{t0}",
+            })
+          }
+          break
+        }
+      }
+    }
+  }
+
   warnings
 }
