@@ -54,6 +54,20 @@ pub fn DiatonicStep::fifths_index(self : DiatonicStep) -> Int32 {
 }
 
 ///|
+/// Octave compensation so `octave_fifths_shift() * 1200 + fifths_index() * 700 == semitone_offset() * 100`.
+pub fn DiatonicStep::octave_fifths_shift(self : DiatonicStep) -> Int32 {
+  match self {
+    F => 1
+    C => 0
+    G => 0
+    D => -1
+    A => -1
+    E => -2
+    B => -2
+  }
+}
+
+///|
 /// Parse an ABC pitch letter into `(step, base_octave)`, where `C..B` is octave 4
 /// (Middle C = C4 = MIDI 60) and `c..b` is octave 5 (c5 = MIDI 72).
 pub fn DiatonicStep::from_abc_char(ch : Char) -> (DiatonicStep, Int32)? {
@@ -77,9 +91,8 @@ pub fn DiatonicStep::from_abc_char(ch : Char) -> (DiatonicStep, Int32)? {
 }
 
 ///|
-/// Accidental prefix in ABC notation (`__`, `_`, `=`, `^`, `^^`, plus microtones `^/`, `_/`, `^3/2`, `_3/2`).
-/// `quarters` stores the pitch offset in quarter-tones (`-4..+4`, where `2` = +1 semitone = 100 cents,
-/// `1` = +50 cents quarter-tone sharp).
+/// Accidental prefix in ABC notation (`__`, `_`, `=`, `^`, `^^`, quarter-tones `^/`, `_/`, `^3/2`, `_3/2`,
+/// or arbitrary rational microtones `^p/q`, `_p/q` via `Fractional(num~, den~)` in semitones).
 #derive(Debug, Eq, ToJson)
 pub(all) enum Accidental {
   DoubleFlat
@@ -91,26 +104,40 @@ pub(all) enum Accidental {
   Sharp
   ThreeQuarterSharp
   DoubleSharp
+  Fractional(num~ : Int32, den~ : Int32)
 }
 
 ///|
-/// Nearest integer semitone shift associated with an accidental (excluding fractional quarter-tone bend).
-pub fn Accidental::semitones(self : Accidental) -> Int32 {
+/// Exact rational semitone shift of an accidental (`1/1` = +100 cents, `1/2` = +50 cents, `1/3` = +33.3 cents).
+pub fn Accidental::semitone_rat(self : Accidental) -> Rat {
   match self {
-    DoubleFlat => -2
-    ThreeQuarterFlat => -1
-    Flat => -1
-    QuarterFlat => 0
-    Natural => 0
-    QuarterSharp => 0
-    Sharp => 1
-    ThreeQuarterSharp => 1
-    DoubleSharp => 2
+    DoubleFlat => Rat::from_int(-2)
+    ThreeQuarterFlat => Rat::from_ints(-3, 2)
+    Flat => Rat::from_int(-1)
+    QuarterFlat => Rat::from_ints(-1, 2)
+    Natural => Rat::zero()
+    QuarterSharp => Rat::from_ints(1, 2)
+    Sharp => Rat::one()
+    ThreeQuarterSharp => Rat::from_ints(3, 2)
+    DoubleSharp => Rat::from_int(2)
+    Fractional(num~, den~) =>
+      if den <= 0 {
+        Rat::zero()
+      } else {
+        Rat::from_ints(num, den)
+      }
   }
 }
 
 ///|
-/// Exact quarter-tone shift (`-4..+4`, where `1` = 50 cents).
+/// Integer semitone shift truncated toward zero (excluding fractional microtonal residual).
+pub fn Accidental::semitones(self : Accidental) -> Int32 {
+  let r = self.semitone_rat()
+  (r.num / r.den).to_int()
+}
+
+///|
+/// Nearest quarter-tone shift (`1` = 50 cents).
 pub fn Accidental::quarter_tones(self : Accidental) -> Int32 {
   match self {
     DoubleFlat => -4
@@ -122,6 +149,7 @@ pub fn Accidental::quarter_tones(self : Accidental) -> Int32 {
     Sharp => 2
     ThreeQuarterSharp => 3
     DoubleSharp => 4
+    Fractional(..) => (self.semitone_rat().to_double() * 2.0).round().to_int()
   }
 }
 
@@ -129,8 +157,9 @@ pub fn Accidental::quarter_tones(self : Accidental) -> Int32 {
 /// Fractional pitch-bend offset in MIDI 14-bit pitch-bend units around `8192`
 /// assuming standard GM `±2` semitones (`4096` units per semitone, `2048` per quarter-tone).
 pub fn Accidental::pitch_bend_value(self : Accidental) -> Int32 {
-  let rem_quarters = self.quarter_tones() - self.semitones() * 2
-  (8192 + rem_quarters * 2048).clamp(min=0, max=16383)
+  let rem = self.semitone_rat().to_double() - self.semitones().to_double()
+  let bend = (8192.0 + rem * 4096.0).round().to_int()
+  bend.clamp(min=0, max=16383)
 }
 
 ///|
@@ -170,7 +199,7 @@ pub fn Mode::is_minor_like(self : Mode) -> Bool {
 }
 
 ///|
-/// Key signature with precomputed per-step semitone alterations for `C..B`.
+/// Key signature with precomputed per-step integer and rational microtonal alterations for `C..B`.
 #derive(Debug, Eq, ToJson)
 pub struct KeySignature {
   tonic : DiatonicStep
@@ -179,6 +208,7 @@ pub struct KeySignature {
   fifths : Int32
   is_none : Bool
   step_alterations : Array[Int32]
+  step_micro_alterations : Array[Rat]
 }
 
 ///|
@@ -202,6 +232,15 @@ fn build_step_alterations(fifths : Int32) -> Array[Int32] {
 }
 
 ///|
+fn build_step_micro_alterations(alts : ArrayView[Int32]) -> Array[Rat] {
+  let out : Array[Rat] = []
+  for a in alts {
+    out.push(Rat::from_int(a))
+  }
+  out
+}
+
+///|
 /// Construct a `KeySignature` from tonic, accidental (`-1`, `0`, `+1`), and mode.
 pub fn KeySignature::new(
   tonic : DiatonicStep,
@@ -211,13 +250,16 @@ pub fn KeySignature::new(
   let fifths = tonic.fifths_index() +
     tonic_accidental * 7 +
     mode.fifths_offset()
+  let alts = build_step_alterations(fifths)
+  let micro_alts = build_step_micro_alterations(alts)
   {
     tonic,
     tonic_accidental,
     mode,
     fifths,
     is_none: false,
-    step_alterations: build_step_alterations(fifths),
+    step_alterations: alts,
+    step_micro_alterations: micro_alts,
   }
 }
 
@@ -230,6 +272,7 @@ pub fn KeySignature::c_major() -> KeySignature {
 ///|
 /// Empty key signature (`K:none`).
 pub fn KeySignature::none() -> KeySignature {
+  let z = Rat::zero()
   {
     tonic: C,
     tonic_accidental: 0,
@@ -237,28 +280,41 @@ pub fn KeySignature::none() -> KeySignature {
     fifths: 0,
     is_none: true,
     step_alterations: [0, 0, 0, 0, 0, 0, 0],
+    step_micro_alterations: [z, z, z, z, z, z, z],
   }
 }
 
 ///|
-/// Return a copy of `self` with an explicit per-step accidental override (e.g. `K:Dm ^c`).
+/// Return a copy of `self` with an explicit per-step accidental override
+/// (including microtones such as `K:Dm ^c` or `K:D _/B ^1/3f`).
 pub fn KeySignature::with_explicit_accidental(
   self : KeySignature,
   step : DiatonicStep,
   acc : Accidental,
 ) -> KeySignature {
   let alts = self.step_alterations.copy()
+  let micro_alts = self.step_micro_alterations.copy()
   alts[step.index()] = acc.semitones()
-  { ..self, step_alterations: alts, }
+  micro_alts[step.index()] = acc.semitone_rat()
+  { ..self, step_alterations: alts, step_micro_alterations: micro_alts, }
 }
 
 ///|
-/// Key-signature alteration (`-2..+2` semitones) for a diatonic step.
+/// Key-signature integer semitone alteration (`-2..+2`) for a diatonic step.
 pub fn KeySignature::alteration_for(
   self : KeySignature,
   step : DiatonicStep,
 ) -> Int32 {
   self.step_alterations[step.index()]
+}
+
+///|
+/// Key-signature exact rational semitone alteration (including microtones) for a diatonic step.
+pub fn KeySignature::micro_alteration_for(
+  self : KeySignature,
+  step : DiatonicStep,
+) -> Rat {
+  self.step_micro_alterations[step.index()]
 }
 
 ///|
@@ -365,8 +421,8 @@ pub fn default_percussion_midi_pitch(
   accidental : Accidental?,
 ) -> Int32 {
   let is_sharp = match accidental {
-    Some(Sharp | DoubleSharp | QuarterSharp | ThreeQuarterSharp) => true
-    _ => false
+    Some(acc) => acc.semitone_rat().is_positive()
+    None => false
   }
   match (step, octave, is_sharp) {
     // Low bass drums
@@ -412,5 +468,53 @@ pub fn compute_midi_pitch(
     127
   } else {
     raw
+  }
+}
+
+///|
+/// Resolve a diatonic pitch with rational microtonal alteration `alt_semitones` under a
+/// linear temperament `(octave_cents, fifth_cents)` (`1200.0, 700.0` for standard 12-TET)
+/// into `(midi_pitch, pitch_bend_14bit)` assuming `±2` semitones GM bend sensitivity.
+pub fn resolve_tempered_midi_and_bend(
+  step : DiatonicStep,
+  octave : Int32,
+  alt_semitones : Rat,
+  transpose~ : Int32 = 0,
+  middle_c_pitch~ : Int32 = 60,
+  octave_cents~ : Double = 1200.0,
+  fifth_cents~ : Double = 700.0,
+) -> (Int32, Int32) {
+  let semis_trunc = (alt_semitones.num / alt_semitones.den).to_int()
+  let c_shift = middle_c_pitch - 60
+  let base_midi = compute_midi_pitch(
+    step,
+    octave,
+    semis_trunc,
+    transpose=transpose + c_shift,
+  )
+  let alt_d = alt_semitones.to_double()
+  let is_standard_12tet = (octave_cents - 1200.0).abs() < 1.0e-6 &&
+    (fifth_cents - 700.0).abs() < 1.0e-6
+  let exact_midi = if is_standard_12tet {
+    ((octave + 1) * 12 + step.semitone_offset() + transpose + c_shift).to_double() +
+    alt_d
+  } else {
+    let oct_count = (octave - 4 + step.octave_fifths_shift()).to_double() -
+      4.0 * alt_d
+    let fifth_count = step.fifths_index().to_double() + 7.0 * alt_d
+    let cents_from_c4 = oct_count * octave_cents +
+      fifth_count * fifth_cents +
+      transpose.to_double() * (octave_cents / 12.0)
+    middle_c_pitch.to_double() + cents_from_c4 / 100.0
+  }
+  let rem_from_base = exact_midi - base_midi.to_double()
+  if rem_from_base >= -2.0 && rem_from_base <= 2.0 {
+    let bend = (8192.0 + rem_from_base * 4096.0).round().to_int()
+    (base_midi, bend.clamp(min=0, max=16383))
+  } else {
+    let nearest = exact_midi.round().to_int().clamp(min=0, max=127)
+    let rem = exact_midi - nearest.to_double()
+    let bend = (8192.0 + rem * 4096.0).round().to_int()
+    (nearest, bend.clamp(min=0, max=16383))
   }
 }

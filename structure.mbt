@@ -1,4 +1,30 @@
 ///|
+fn filter_verse_for_pass(
+  elements : ArrayView[VoiceElement],
+  pass : Int32,
+) -> Array[VoiceElement] {
+  let out : Array[VoiceElement] = []
+  for elem in elements {
+    match elem {
+      VerseLyric(verse~, total_verses~, text~) => {
+        let target = if total_verses <= 1 {
+          1
+        } else if pass <= total_verses {
+          pass
+        } else {
+          total_verses
+        }
+        if verse == target {
+          out.push(LyricSyllable(text))
+        }
+      }
+      other => out.push(other)
+    }
+  }
+  out
+}
+
+///|
 fn expand_dc_ds_navigation(
   linear : ArrayView[VoiceElement],
 ) -> Array[VoiceElement] {
@@ -28,11 +54,7 @@ fn expand_dc_ds_navigation(
   }
 
   if !has_nav {
-    let copy : Array[VoiceElement] = []
-    for e in linear {
-      copy.push(e)
-    }
-    return copy
+    return filter_verse_for_pass(linear, 1)
   }
 
   let out : Array[VoiceElement] = []
@@ -88,6 +110,20 @@ fn expand_dc_ds_navigation(
         } else {
           pc += 1
         }
+      VerseLyric(verse~, total_verses~, text~) => {
+        let nav_pass = if jumped { 2 } else { 1 }
+        let target = if total_verses <= 1 {
+          1
+        } else if nav_pass <= total_verses {
+          nav_pass
+        } else {
+          total_verses
+        }
+        if verse == target {
+          out.push(LyricSyllable(text))
+        }
+        pc += 1
+      }
       other => {
         out.push(other)
         pc += 1
@@ -134,13 +170,17 @@ pub fn expand_voice_structure(
   }
 
   let assembled : Array[VoiceElement] = []
-  for e in expand_repeats(intro) {
+  for e in filter_verse_for_pass(expand_repeats(intro), 1) {
     assembled.push(e)
   }
+  let part_play_counts : Map[Char, Int32] = Map([])
   for part_ch in part_order {
     if sections.get(part_ch) is Some(sec_elems) {
+      let count = part_play_counts.get(part_ch).unwrap_or(0) + 1
+      part_play_counts[part_ch] = count
       assembled.push(BarLine)
-      for e in expand_repeats(sec_elems) {
+      let rep_expanded = expand_repeats(sec_elems)
+      for e in filter_verse_for_pass(rep_expanded, count) {
         assembled.push(e)
       }
     }

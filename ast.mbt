@@ -166,7 +166,16 @@ pub(all) enum NavKind {
 }
 
 ///|
-/// Mid-tune context changes inside a voice stream.
+/// Target channel family for `%%MIDI control` and `%%MIDI pitchbend` directives.
+#derive(Debug, Eq, ToJson)
+pub(all) enum ControlTarget {
+  Voice
+  Bass
+  Chord
+}
+
+///|
+/// Mid-tune context changes and C `abc2midi` directives inside a voice stream.
 #derive(Debug, Eq, ToJson)
 pub(all) enum InlineField {
   Key(KeySignature, transpose~ : Int32?)
@@ -177,12 +186,49 @@ pub(all) enum InlineField {
   MidiProgram(Int32)
   MidiChannel(Int32)
   MidiTranspose(Int32)
+  MidiRTranspose(Int32)
+  MidiMiddleC(Int32)
   MidiVelocity(Int32)
+  MidiControl(target~ : ControlTarget, controller~ : Int32, value~ : Int32)
+  MidiPitchBend(target~ : ControlTarget, value~ : Int32)
+  MidiPortamento(Int32)
   MidiDrumMap(pitch~ : PitchSpec, midi_note~ : Int32)
   PercussionMode(Bool)
   GChordEnable(Bool)
   GChordPattern(String)
   GChordProgram(Int32)
+  GChordProgramOctave(prog~ : Int32, octave~ : Int32)
+  GChordBassProgram(prog~ : Int32, octave~ : Int32)
+  GChordBassVol(Int32)
+  GChordChordVol(Int32)
+  GChordBars(Int32)
+  ChordName(name~ : String, intervals~ : Array[Int32])
+  DrumEnable(Bool)
+  DrumPattern(
+    pattern~ : String,
+    drums~ : Array[Int32],
+    velocities~ : Array[Int32],
+  )
+  DrumBars(Int32)
+  DroneEnable(Bool)
+  DroneConfig(
+    program~ : Int32,
+    pitch1~ : Int32,
+    pitch2~ : Int32,
+    vel1~ : Int32,
+    vel2~ : Int32,
+  )
+  BeatConfig(a~ : Int32, b~ : Int32, c~ : Int32, n~ : Int32)
+  BeatString(String)
+  BeatAccents(Bool)
+  BeatMod(Int32)
+  StressModel(Int32)
+  TemperamentLinear(octave_cents~ : Double, fifth_cents~ : Double)
+  TemperamentNormal
+  GraceFraction(Rat)
+  GraceDivider(Int32)
+  FermataFixed(Bool)
+  ExpandOrnaments(Bool)
   NormalGate(Int32)
 }
 
@@ -205,9 +251,11 @@ pub(all) enum VoiceElement {
   Pedal(Bool)
   NavMarker(NavKind)
   LyricSyllable(String)
+  VerseLyric(verse~ : Int32, total_verses~ : Int32, text~ : String)
   BarLine
   RepeatStart
   RepeatEnd
+  RepeatEndCount(Int32)
   Ending(Array[Int32])
   Dynamic(Int32)
   Annotation(String)
@@ -230,6 +278,7 @@ pub struct AbcTune {
   reference : Int32
   titles : Array[String]
   composer : String?
+  words : Array[String]
   part_order : Array[Char]
   meter : Meter
   unit_length : Rat

@@ -72,6 +72,12 @@ pub fn Rat::is_positive(self : Rat) -> Bool {
 }
 
 ///|
+/// Convert rational value to `Double`.
+pub fn Rat::to_double(self : Rat) -> Double {
+  self.num.to_double() / self.den.to_double()
+}
+
+///|
 /// Convert a whole-note fraction to integer MIDI ticks (rounded to nearest).
 pub fn Rat::to_ticks(self : Rat, whole_note_ticks : Int32) -> Int32 {
   let scaled = self.num * whole_note_ticks.to_int64()

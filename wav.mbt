@@ -155,6 +155,7 @@ fn extract_synth_events(
       continue
     }
     let bends : Array[(Int32, Int32)] = []
+    let cc7s : Array[(Int32, Int32)] = []
     let cc11s : Array[(Int32, Int32)] = []
     let progs : Array[(Int32, Int32)] = []
     let pedals : Array[(Int32, Bool)] = []
@@ -163,6 +164,7 @@ fn extract_synth_events(
     for ev in trk.events {
       match ev.kind {
         PitchBend(value~, ..) => bends.push((ev.tick, value))
+        ControlChange(controller=7, value~, ..) => cc7s.push((ev.tick, value))
         ControlChange(controller=11, value~, ..) => cc11s.push((ev.tick, value))
         ControlChange(controller=64, value~, ..) =>
           pedals.push((ev.tick, value >= 64))
@@ -171,6 +173,7 @@ fn extract_synth_events(
       }
     }
     bends.sort_by((a, b) => a.0.compare(b.0))
+    cc7s.sort_by((a, b) => a.0.compare(b.0))
     cc11s.sort_by((a, b) => a.0.compare(b.0))
     progs.sort_by((a, b) => a.0.compare(b.0))
     pedals.sort_by((a, b) => a.0.compare(b.0))
@@ -186,7 +189,9 @@ fn extract_synth_events(
       let s1 = tick_to_seconds(segs, tpq, eff_off)
       let dur_sec = if s1 - s0 > 0.018 { s1 - s0 } else { 0.018 }
       let bend = lookup_step_value(bends, n.start_tick, 8192)
+      let cc7 = lookup_step_value(cc7s, n.start_tick, 100)
       let cc11 = lookup_step_value(cc11s, n.start_tick, 100)
+      let combined_expr = (cc11 * cc7 / 100).clamp(min=1, max=127)
       let prog = lookup_step_value(progs, n.start_tick, base_prog)
       out.push({
         start_sec: s0,
@@ -196,7 +201,7 @@ fn extract_synth_events(
         pitch: n.pitch,
         bend,
         velocity: n.velocity,
-        cc11,
+        cc11: combined_expr,
         track_idx: t_idx,
       })
     }

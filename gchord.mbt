@@ -70,8 +70,12 @@ fn parse_chord_quality(qual : String) -> (Array[Int32], Int32)? {
 
 ///|
 /// Parse an ABC quoted string into a `GuitarChord` if it is a valid chord symbol
-/// (or `"N.C."` / `"tacet"`), returning `None` for text annotations (`"^..."`, `"Fine"`, `"D.C."`).
-pub fn parse_guitar_chord(raw : StringView) -> GuitarChord? {
+/// (or `"N.C."` / `"tacet"`), honoring optional user-defined `%%MIDI chordname` intervals
+/// and returning `None` for text annotations (`"^..."`, `"Fine"`, `"D.C."`).
+pub fn parse_guitar_chord(
+  raw : StringView,
+  custom_chords? : Map[String, Array[Int32]],
+) -> GuitarChord? {
   let trimmed = raw.trim()
   if trimmed == "" {
     return None
@@ -131,9 +135,31 @@ pub fn parse_guitar_chord(raw : StringView) -> GuitarChord? {
       qual_sb.write_char(ch)
     }
   }
-  guard parse_chord_quality(qual_sb.to_string()) is Some((intervals, fifth_off)) else {
-    return None
+  let qual_str = qual_sb.to_string()
+  let custom_match : (Array[Int32], Int32)? = match custom_chords {
+    Some(cmap) =>
+      match cmap.get(qual_str) {
+        Some(ivs) => {
+          let fifth = if ivs.contains(7) {
+            7
+          } else if ivs.contains(6) {
+            6
+          } else if ivs.contains(8) {
+            8
+          } else {
+            7
+          }
+          Some((ivs.copy(), fifth))
+        }
+        None => None
+      }
+    None => None
   }
+  let resolved = match custom_match {
+    Some(pair) => Some(pair)
+    None => parse_chord_quality(qual_str)
+  }
+  guard resolved is Some((intervals, fifth_off)) else { return None }
   let fifth_pc = (root_pc + fifth_off) % 12
   Some({
     symbol: trimmed.to_owned(),
@@ -225,52 +251,186 @@ pub fn default_gchord_pattern(meter : Meter) -> String {
 }
 
 ///|
+priv struct PatternStep {
+  action : Char
+  units : Int32
+  start_unit : Int32
+  hit_index : Int32
+}
+
+///|
+fn parse_weighted_pattern(pat : StringView) -> (Array[PatternStep], Int32) {
+  let chars = string_to_chars(pat)
+  let steps : Array[PatternStep] = []
+  let mut total_units = 0
+  let mut hit_idx = 0
+  let mut i = 0
+  while i < chars.length() {
+    let ch = chars[i]
+    if ch == ' ' || ch == '\t' {
+      i += 1
+      continue
+    }
+    if is_ascii_digit(ch) {
+      i += 1
+      continue
+    }
+    i += 1
+    let mut weight = 0
+    let mut has_w = false
+    while i < chars.length() && is_ascii_digit(chars[i]) {
+      has_w = true
+      weight = weight * 10 + (chars[i].to_int() - '0'.to_int())
+      i += 1
+    }
+    let units = if has_w && weight > 0 {
+      weight.clamp(min=1, max=64)
+    } else {
+      1
+    }
+    let cur_hit = if ch == 'd' || ch == 'D' {
+      let h = hit_idx
+      hit_idx += 1
+      h
+    } else {
+      -1
+    }
+    steps.push({
+      action: ch,
+      units,
+      start_unit: total_units,
+      hit_index: cur_hit,
+    })
+    total_units += units
+  }
+  (steps, total_units)
+}
+
+///|
+priv struct GChordControlEvent {
+  tick : Int32
+  is_bass : Bool
+  cc : (Int32, Int32)?
+  bend : Int32?
+}
+
+///|
 priv struct GChordSegment {
   start_time : Rat
-  bar_start : Rat
+  cycle_anchor : Rat
   meter : Meter
   pattern_override : String?
-  program : Int32
+  gchord_bars : Int32
+  chord_program : Int32
+  chord_octave : Int32
+  chord_vol : Int32?
+  bass_program : Int32?
+  bass_octave : Int32
+  bass_vol : Int32?
   base_velocity : Int32
   chord : GuitarChord
 }
 
 ///|
-fn count_trailing_z(pat_chars : ArrayView[Char], slot : Int32) -> Int32 {
-  let mut count = 0
+fn count_trailing_z_units(
+  steps : ArrayView[PatternStep],
+  slot : Int32,
+) -> Int32 {
+  let mut units = 0
   let mut j = slot + 1
-  while j < pat_chars.length() && pat_chars[j] == 'z' {
-    count += 1
+  while j < steps.length() && (steps[j].action == 'z' || steps[j].action == 'Z') {
+    units += steps[j].units
     j += 1
   }
-  count
+  units
 }
 
 ///|
-fn synthesize_gchord_track(
+fn synthesize_gchord_tracks(
   segments : ArrayView[GChordSegment],
+  extra_controls : ArrayView[GChordControlEvent],
   end_time : Rat,
-  channel : Int32,
-  init_program : Int32,
+  used_channels : Map[Int32, Bool],
+  channel_cursor : Ref[Int32],
   whole_ticks : Int32,
-) -> MidiTrack? {
+) -> Array[MidiTrack] {
   let mut has_active = false
+  let mut split_bass = false
   for seg in segments {
     if !seg.chord.is_silent {
       has_active = true
-      break
+    }
+    if seg.bass_program is Some(_) {
+      split_bass = true
+    }
+  }
+  for ctl in extra_controls {
+    if ctl.is_bass {
+      split_bass = true
     }
   }
   if !has_active {
-    return None
+    return []
   }
 
-  let notes : Array[MidiNote] = []
-  let events : Array[MidiEvent] = []
-  let track_name = "GChord Accompaniment"
-  let mut cur_prog = init_program.clamp(min=0, max=127)
-  events.push({ tick: 0, kind: TrackName(track_name), })
-  events.push({ tick: 0, kind: ProgramChange(channel~, program=cur_prog), })
+  let chord_ch = allocate_melodic_channel(used_channels, channel_cursor)
+  let bass_ch = if split_bass {
+    allocate_melodic_channel(used_channels, channel_cursor)
+  } else {
+    chord_ch
+  }
+
+  let chord_notes : Array[MidiNote] = []
+  let chord_events : Array[MidiEvent] = []
+  let mut cur_chord_prog = segments[0].chord_program.clamp(min=0, max=127)
+  chord_events.push({ tick: 0, kind: TrackName("GChord Accompaniment"), })
+  chord_events.push({
+    tick: 0,
+    kind: ProgramChange(channel=chord_ch, program=cur_chord_prog),
+  })
+
+  let bass_notes : Array[MidiNote] = []
+  let bass_events : Array[MidiEvent] = []
+  let mut cur_bass_prog = segments[0].bass_program
+    .unwrap_or(cur_chord_prog)
+    .clamp(min=0, max=127)
+  if split_bass {
+    bass_events.push({ tick: 0, kind: TrackName("GChord Bass"), })
+    bass_events.push({
+      tick: 0,
+      kind: ProgramChange(channel=bass_ch, program=cur_bass_prog),
+    })
+  }
+
+  for ctl in extra_controls {
+    if ctl.is_bass && split_bass {
+      if ctl.cc is Some((controller, value)) {
+        bass_events.push({
+          tick: ctl.tick,
+          kind: ControlChange(channel=bass_ch, controller~, value~),
+        })
+      }
+      if ctl.bend is Some(value) {
+        bass_events.push({
+          tick: ctl.tick,
+          kind: PitchBend(channel=bass_ch, value~),
+        })
+      }
+    } else {
+      if ctl.cc is Some((controller, value)) {
+        chord_events.push({
+          tick: ctl.tick,
+          kind: ControlChange(channel=chord_ch, controller~, value~),
+        })
+      }
+      if ctl.bend is Some(value) {
+        chord_events.push({
+          tick: ctl.tick,
+          kind: PitchBend(channel=chord_ch, value~),
+        })
+      }
+    }
+  }
 
   for idx, seg in segments {
     let raw_seg_end = if idx + 1 < segments.length() {
@@ -283,68 +443,112 @@ fn synthesize_gchord_track(
       continue
     }
 
-    if seg.program != cur_prog {
-      cur_prog = seg.program.clamp(min=0, max=127)
+    let next_c_prog = seg.chord_program.clamp(min=0, max=127)
+    if next_c_prog != cur_chord_prog {
+      cur_chord_prog = next_c_prog
       let tick = seg.start_time.to_ticks(whole_ticks)
-      events.push({ tick, kind: ProgramChange(channel~, program=cur_prog), })
+      chord_events.push({
+        tick,
+        kind: ProgramChange(channel=chord_ch, program=cur_chord_prog),
+      })
+    }
+    if split_bass {
+      let next_b_prog = seg.bass_program
+        .unwrap_or(cur_bass_prog)
+        .clamp(min=0, max=127)
+      if next_b_prog != cur_bass_prog {
+        cur_bass_prog = next_b_prog
+        let tick = seg.start_time.to_ticks(whole_ticks)
+        bass_events.push({
+          tick,
+          kind: ProgramChange(channel=bass_ch, program=cur_bass_prog),
+        })
+      }
     }
 
     let pat_str = match seg.pattern_override {
       Some(p) if p != "" => p
       _ => default_gchord_pattern(seg.meter)
     }
-    let pat_chars : Array[Char] = []
-    for ch in pat_str {
-      pat_chars.push(ch)
-    }
-    let pat_len = pat_chars.length()
-    if pat_len == 0 {
+    let (steps, total_units) = parse_weighted_pattern(pat_str)
+    if steps.length() == 0 || total_units <= 0 {
       continue
     }
 
-    let meas_len = seg.meter.measure_length()
-    let step_dur = meas_len / Rat::from_int(pat_len)
-    if !step_dur.is_positive() {
+    let bars_span = seg.gchord_bars.clamp(min=1, max=32)
+    let cycle_len = seg.meter.measure_length() * Rat::from_int(bars_span)
+    let unit_dur = cycle_len / Rat::from_int(total_units)
+    if !unit_dur.is_positive() || !cycle_len.is_positive() {
       continue
     }
 
-    let upper = seg.chord.upper_voicing()
-    let bass_vel_base = (seg.base_velocity * 78 / 100).clamp(min=24, max=112)
-    let chord_vel_base = (seg.base_velocity * 64 / 100).clamp(min=20, max=100)
-
-    // Find first pulse index `k` relative to `seg.bar_start`
-    let rel = seg.start_time - seg.bar_start
-    let q_rat = rel / step_dur
-    let mut k = (q_rat.num / q_rat.den).to_int()
-    while seg.bar_start + Rat::from_int(k) * step_dur < seg.start_time {
-      k += 1
+    let raw_upper = seg.chord.upper_voicing()
+    let upper : Array[Int32] = []
+    for p in raw_upper {
+      upper.push((p + seg.chord_octave * 12).clamp(min=0, max=127))
+    }
+    let bass_vel_base = match seg.bass_vol {
+      Some(bv) => bv.clamp(min=1, max=127)
+      None => (seg.base_velocity * 78 / 100).clamp(min=24, max=112)
+    }
+    let chord_vel_base = match seg.chord_vol {
+      Some(cv) => cv.clamp(min=1, max=127)
+      None => (seg.base_velocity * 64 / 100).clamp(min=20, max=100)
     }
 
-    // If chord starts off-grid between pulses, strike a crisp syncopated block chord
-    let first_grid = seg.bar_start + Rat::from_int(k) * step_dur
-    if seg.start_time < first_grid {
-      let sync_end = if first_grid < seg_end { first_grid } else { seg_end }
+    let b_notes_target = if split_bass { bass_notes } else { chord_notes }
+    let b_events_target = if split_bass { bass_events } else { chord_events }
+
+    // Locate starting pattern cycle relative to `seg.cycle_anchor`
+    let rel = seg.start_time - seg.cycle_anchor
+    let cyc_rat = rel / cycle_len
+    let mut cycle_idx = (cyc_rat.num / cyc_rat.den).to_int()
+    if seg.cycle_anchor + Rat::from_int(cycle_idx) * cycle_len > seg.start_time {
+      cycle_idx -= 1
+    }
+
+    // Check first grid step at or after `seg.start_time` for off-grid syncopated strike
+    let mut first_grid : Rat? = None
+    for c_try in cycle_idx..<=(cycle_idx + 2) {
+      let c_base = seg.cycle_anchor + Rat::from_int(c_try) * cycle_len
+      for st in steps {
+        let st_onset = c_base + Rat::from_int(st.start_unit) * unit_dur
+        if st_onset >= seg.start_time {
+          first_grid = Some(st_onset)
+          break
+        }
+      }
+      if first_grid is Some(_) {
+        break
+      }
+    }
+
+    if first_grid is Some(fg) && seg.start_time < fg {
+      let sync_end = if fg < seg_end { fg } else { seg_end }
       let sync_dur = (sync_end - seg.start_time) * Rat::from_ints(4, 5)
       if sync_dur.is_positive() {
-        let bp = seg.chord.bass_pitch(use_fifth=false)
+        let bp = (seg.chord.bass_pitch(use_fifth=false) + seg.bass_octave * 12).clamp(
+          min=0,
+          max=127,
+        )
         emit_note_from_rat(
-          notes,
-          events,
+          b_notes_target,
+          b_events_target,
           seg.start_time,
           seg.start_time + sync_dur,
           whole_ticks,
-          channel,
+          bass_ch,
           bp,
           bass_vel_base,
         )
         for up in upper {
           emit_note_from_rat(
-            notes,
-            events,
+            chord_notes,
+            chord_events,
             seg.start_time,
             seg.start_time + sync_dur,
             whole_ticks,
-            channel,
+            chord_ch,
             up,
             chord_vel_base,
           )
@@ -353,126 +557,186 @@ fn synthesize_gchord_track(
     }
 
     let mut is_first_pulse_of_chord = true
-    let mut guard_steps = 0
-    while guard_steps < 4096 {
-      guard_steps += 1
-      let onset = seg.bar_start + Rat::from_int(k) * step_dur
-      if onset >= seg_end {
+    let mut guard_cycles = 0
+    while guard_cycles < 2048 {
+      guard_cycles += 1
+      let c_base = seg.cycle_anchor + Rat::from_int(cycle_idx) * cycle_len
+      if c_base >= seg_end {
         break
       }
-      let slot = (k % pat_len + pat_len) % pat_len
-      let act = pat_chars[slot]
-      let avail = seg_end - onset
-      let bass_vel = if slot == 0 {
-        (bass_vel_base + 6).clamp(min=24, max=118)
-      } else {
-        bass_vel_base
-      }
-
-      match act {
-        'z' => ()
-        'f' | 'F' | 'A' | 'a' => {
-          let use_fifth = (act == 'A' || act == 'a' || act == 'F') &&
-            !is_first_pulse_of_chord
-          let bp = seg.chord.bass_pitch(use_fifth~)
-          let extra_z = count_trailing_z(pat_chars, slot)
-          let span_steps = 1 + (if extra_z > 0 { 1 } else { 0 })
-          let raw_span = step_dur * Rat::from_int(span_steps)
-          let capped = if raw_span < avail { raw_span } else { avail }
-          let gated = capped * Rat::from_ints(17, 20)
-          emit_note_from_rat(
-            notes,
-            events,
-            onset,
-            onset + gated,
-            whole_ticks,
-            channel,
-            bp,
-            bass_vel,
-          )
+      for slot, st in steps {
+        let onset = c_base + Rat::from_int(st.start_unit) * unit_dur
+        if onset < seg.start_time {
+          continue
         }
-        'c' => {
-          let capped = if step_dur < avail { step_dur } else { avail }
-          let gated = capped * Rat::from_ints(7, 10)
-          for up in upper {
+        if onset >= seg_end {
+          break
+        }
+        let step_dur = Rat::from_int(st.units) * unit_dur
+        let avail = seg_end - onset
+        let bass_vel = if slot == 0 && seg.bass_vol is None {
+          (bass_vel_base + 6).clamp(min=24, max=118)
+        } else {
+          bass_vel_base
+        }
+        let act = st.action
+        match act {
+          'z' | 'Z' => ()
+          'f' | 'F' | 'A' | 'a' => {
+            let use_fifth = (act == 'A' || act == 'a' || act == 'F') &&
+              !is_first_pulse_of_chord
+            let bp = (seg.chord.bass_pitch(use_fifth~) + seg.bass_octave * 12).clamp(
+              min=0,
+              max=127,
+            )
+            let extra_z = count_trailing_z_units(steps, slot)
+            let bonus_units = if st.units == 1 && extra_z > 0 { 1 } else { 0 }
+            let raw_span = unit_dur * Rat::from_int(st.units + bonus_units)
+            let capped = if raw_span < avail { raw_span } else { avail }
+            let gated = capped * Rat::from_ints(17, 20)
             emit_note_from_rat(
-              notes,
-              events,
+              b_notes_target,
+              b_events_target,
               onset,
               onset + gated,
               whole_ticks,
-              channel,
-              up,
-              chord_vel_base,
+              bass_ch,
+              bp,
+              bass_vel,
             )
           }
-        }
-        'b' => {
-          let bp = seg.chord.bass_pitch(use_fifth=false)
-          let capped = if step_dur < avail { step_dur } else { avail }
-          let gated = capped * Rat::from_ints(4, 5)
-          emit_note_from_rat(
-            notes,
-            events,
-            onset,
-            onset + gated,
-            whole_ticks,
-            channel,
-            bp,
-            bass_vel,
-          )
-          for up in upper {
-            emit_note_from_rat(
-              notes,
-              events,
-              onset,
-              onset + gated,
-              whole_ticks,
-              channel,
-              up,
-              chord_vel_base,
-            )
-          }
-        }
-        'g' | 'h' | 'i' | 'j' =>
-          if upper.length() > 0 {
-            let tone_idx = match act {
-              'g' => 0
-              'h' => 1
-              'i' => 2
-              _ => 3
-            }
-            let up = upper[tone_idx % upper.length()]
+          'c' => {
             let capped = if step_dur < avail { step_dur } else { avail }
-            let gated = capped * Rat::from_ints(9, 10)
+            let gated = capped * Rat::from_ints(7, 10)
+            for up in upper {
+              emit_note_from_rat(
+                chord_notes,
+                chord_events,
+                onset,
+                onset + gated,
+                whole_ticks,
+                chord_ch,
+                up,
+                chord_vel_base,
+              )
+            }
+          }
+          'b' => {
+            let bp = (seg.chord.bass_pitch(use_fifth=false) +
+            seg.bass_octave * 12).clamp(min=0, max=127)
+            let capped = if step_dur < avail { step_dur } else { avail }
+            let gated = capped * Rat::from_ints(4, 5)
             emit_note_from_rat(
-              notes,
-              events,
+              b_notes_target,
+              b_events_target,
               onset,
               onset + gated,
               whole_ticks,
-              channel,
-              up,
-              chord_vel_base,
+              bass_ch,
+              bp,
+              bass_vel,
             )
+            for up in upper {
+              emit_note_from_rat(
+                chord_notes,
+                chord_events,
+                onset,
+                onset + gated,
+                whole_ticks,
+                chord_ch,
+                up,
+                chord_vel_base,
+              )
+            }
           }
-        _ => ()
+          'g' | 'h' | 'i' | 'j' =>
+            if upper.length() > 0 {
+              let tone_idx = match act {
+                'g' => 0
+                'h' => 1
+                'i' => 2
+                _ => 3
+              }
+              let up = upper[tone_idx % upper.length()]
+              let capped = if step_dur < avail { step_dur } else { avail }
+              let gated = capped * Rat::from_ints(9, 10)
+              emit_note_from_rat(
+                chord_notes,
+                chord_events,
+                onset,
+                onset + gated,
+                whole_ticks,
+                chord_ch,
+                up,
+                chord_vel_base,
+              )
+            }
+          'G' | 'H' | 'I' | 'J' =>
+            if raw_upper.length() > 0 {
+              let tone_idx = match act {
+                'G' => 0
+                'H' => 1
+                'I' => 2
+                _ => 3
+              }
+              let low_arp = (raw_upper[tone_idx % raw_upper.length()] -
+              12 +
+              seg.bass_octave * 12).clamp(min=0, max=127)
+              let capped = if step_dur < avail { step_dur } else { avail }
+              let gated = capped * Rat::from_ints(9, 10)
+              emit_note_from_rat(
+                b_notes_target,
+                b_events_target,
+                onset,
+                onset + gated,
+                whole_ticks,
+                bass_ch,
+                low_arp,
+                bass_vel,
+              )
+            }
+          _ => ()
+        }
+        is_first_pulse_of_chord = false
       }
-      is_first_pulse_of_chord = false
-      k += 1
+      cycle_idx += 1
     }
   }
 
-  if notes.length() == 0 {
-    None
-  } else {
-    Some({
-      name: track_name,
-      channel: Some(channel),
-      program: Some(cur_prog),
-      notes,
+  let out : Array[MidiTrack] = []
+  if chord_notes.length() > 0 {
+    chord_notes.sort_by((a, b) => {
+      if a.start_tick != b.start_tick {
+        a.start_tick.compare(b.start_tick)
+      } else {
+        a.pitch.compare(b.pitch)
+      }
+    })
+    out.push({
+      name: "GChord Accompaniment",
+      channel: Some(chord_ch),
+      program: Some(cur_chord_prog),
+      notes: chord_notes,
       lyrics: [],
-      events,
+      events: chord_events,
     })
   }
+  if split_bass && bass_notes.length() > 0 {
+    bass_notes.sort_by((a, b) => {
+      if a.start_tick != b.start_tick {
+        a.start_tick.compare(b.start_tick)
+      } else {
+        a.pitch.compare(b.pitch)
+      }
+    })
+    out.push({
+      name: "GChord Bass",
+      channel: Some(bass_ch),
+      program: Some(cur_bass_prog),
+      notes: bass_notes,
+      lyrics: [],
+      events: bass_events,
+    })
+  }
+  out
 }

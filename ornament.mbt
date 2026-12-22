@@ -261,6 +261,227 @@ pub fn compute_beat_stress_delta(bar_pos : Rat, meter : Meter) -> Int32 {
 }
 
 ///|
+/// Return `(velocities, duration_multipliers)` per equal subdivision of a measure
+/// for Phil Taylor / Barfly's `%%MIDI stressmodel` (`1` = velocity only, `2` = velocity + swing duration).
+/// The duration multipliers in every table sum to the exact segment count `N`,
+/// guaranteeing zero cumulative barline drift.
+fn barfly_stress_table(meter : Meter) -> (Array[Int32], Array[Rat])? {
+  if meter.is_free || meter.num <= 0 || meter.den <= 0 {
+    return None
+  }
+  if (meter.num == 4 && meter.den == 4) || (meter.num == 2 && meter.den == 2) {
+    Some(
+      (
+        [110, 80, 95, 80, 102, 80, 95, 80],
+        [
+          Rat::from_ints(23, 20),
+          Rat::from_ints(17, 20),
+          Rat::from_ints(22, 20),
+          Rat::from_ints(18, 20),
+          Rat::from_ints(23, 20),
+          Rat::from_ints(17, 20),
+          Rat::from_ints(22, 20),
+          Rat::from_ints(18, 20),
+        ],
+      ),
+    )
+  } else if meter.num == 2 && meter.den == 4 {
+    Some(
+      (
+        [110, 80, 98, 80],
+        [
+          Rat::from_ints(23, 20),
+          Rat::from_ints(17, 20),
+          Rat::from_ints(22, 20),
+          Rat::from_ints(18, 20),
+        ],
+      ),
+    )
+  } else if meter.num == 6 && meter.den == 8 {
+    Some(
+      (
+        [112, 78, 88, 104, 78, 88],
+        [
+          Rat::from_ints(23, 20),
+          Rat::from_ints(17, 20),
+          Rat::one(),
+          Rat::from_ints(22, 20),
+          Rat::from_ints(18, 20),
+          Rat::one(),
+        ],
+      ),
+    )
+  } else if meter.num == 9 && meter.den == 8 {
+    Some(
+      (
+        [112, 78, 88, 102, 78, 88, 100, 78, 88],
+        [
+          Rat::from_ints(23, 20),
+          Rat::from_ints(17, 20),
+          Rat::one(),
+          Rat::from_ints(22, 20),
+          Rat::from_ints(18, 20),
+          Rat::one(),
+          Rat::from_ints(22, 20),
+          Rat::from_ints(18, 20),
+          Rat::one(),
+        ],
+      ),
+    )
+  } else if meter.num == 12 && meter.den == 8 {
+    Some(
+      (
+        [112, 78, 88, 100, 78, 88, 106, 78, 88, 100, 78, 88],
+        [
+          Rat::from_ints(23, 20),
+          Rat::from_ints(17, 20),
+          Rat::one(),
+          Rat::from_ints(22, 20),
+          Rat::from_ints(18, 20),
+          Rat::one(),
+          Rat::from_ints(23, 20),
+          Rat::from_ints(17, 20),
+          Rat::one(),
+          Rat::from_ints(22, 20),
+          Rat::from_ints(18, 20),
+          Rat::one(),
+        ],
+      ),
+    )
+  } else if meter.num == 3 && (meter.den == 4 || meter.den == 2) {
+    Some(
+      (
+        [110, 82, 92, 78, 88, 76],
+        [
+          Rat::from_ints(22, 20),
+          Rat::one(),
+          Rat::from_ints(19, 20),
+          Rat::from_ints(19, 20),
+          Rat::one(),
+          Rat::one(),
+        ],
+      ),
+    )
+  } else {
+    None
+  }
+}
+
+///|
+/// Monotonic piecewise-linear intra-measure time warp for `%%MIDI stressmodel 2`.
+/// Maps unwarped offset `bar_pos` to warped offset inside the measure while fixing
+/// `0 -> 0` and `meas_len -> meas_len`.
+fn warp_bar_offset_stressmodel2(bar_pos : Rat, meter : Meter) -> Rat {
+  guard barfly_stress_table(meter) is Some((_, weights)) else { return bar_pos }
+  let meas_len = meter.measure_length()
+  let n = weights.length()
+  if !meas_len.is_positive() || n <= 0 {
+    return bar_pos
+  }
+  let mut whole_bars = 0L
+  let mut rem = bar_pos
+  if rem >= meas_len {
+    let q = rem / meas_len
+    whole_bars = q.num / q.den
+    rem = rem - Rat::new(whole_bars * meas_len.num, meas_len.den)
+  } else if rem.num < 0L {
+    return bar_pos
+  }
+  let seg_dur = meas_len / Rat::from_int(n)
+  let seg_q = rem / seg_dur
+  let seg_idx = (seg_q.num / seg_q.den).to_int().clamp(min=0, max=n - 1)
+  let local_in_seg = rem - seg_dur * Rat::from_int(seg_idx)
+  let mut warped = Rat::new(whole_bars * meas_len.num, meas_len.den)
+  for k in 0..<seg_idx {
+    warped = warped + seg_dur * weights[k]
+  }
+  warped + local_in_seg * weights[seg_idx]
+}
+
+///|
+/// Compute the effective base+stress velocity under C `abc2midi` `beat`, `beatstring`,
+/// `beataccents`/`nobeataccents`, `beatmod`, and `stressmodel`.
+fn resolve_c_beat_velocity(
+  base_vel : Int32,
+  bar_pos : Rat,
+  meter : Meter,
+  unit_length : Rat,
+  beat_accents : Bool,
+  beat_mod : Int32,
+  beat_cfg : (Int32, Int32, Int32, Int32)?,
+  beat_string : String?,
+  stress_model : Int32,
+) -> Int32 {
+  if !beat_accents {
+    return (base_vel + beat_mod).clamp(min=1, max=127)
+  }
+  let meas_len = meter.measure_length()
+  let mut pos = bar_pos
+  if meas_len.is_positive() && pos >= meas_len {
+    let q = pos / meas_len
+    let bars = q.num / q.den
+    pos = pos - Rat::new(bars * meas_len.num, meas_len.den)
+  }
+
+  if stress_model > 0 {
+    if barfly_stress_table(meter) is Some((vels, _)) && meas_len.is_positive() {
+      let n = vels.length()
+      let seg_dur = meas_len / Rat::from_int(n)
+      let seg_q = pos / seg_dur
+      let on_grid = seg_q.den == 1L
+      let idx = (seg_q.num / seg_q.den).to_int().clamp(min=0, max=n - 1)
+      let raw_v = if on_grid { vels[idx] } else { vels[idx] - 8 }
+      return (raw_v + beat_mod).clamp(min=1, max=127)
+    }
+  }
+
+  if beat_string is Some(bstr) && bstr != "" && meas_len.is_positive() {
+    let chars = string_to_chars(bstr)
+    let n = chars.length()
+    if n > 0 {
+      let (va, vb, vc, _) = beat_cfg.unwrap_or((105, 95, 80, 1))
+      let step_dur = meas_len / Rat::from_int(n)
+      let q = pos / step_dur
+      let raw_v = if q.den == 1L {
+        let slot = (q.num.to_int() % n + n) % n
+        match chars[slot] {
+          'f' | 'F' => va
+          'm' | 'M' => vb
+          _ => vc
+        }
+      } else {
+        vc
+      }
+      return (raw_v + beat_mod).clamp(min=1, max=127)
+    }
+  }
+
+  if beat_cfg is Some((va, vb, vc, group_n)) {
+    let raw_v = if pos.is_zero() {
+      va
+    } else {
+      let beat_step = unit_length * Rat::from_int(group_n.clamp(min=1, max=32))
+      if beat_step.is_positive() {
+        let q = pos / beat_step
+        if q.den == 1L {
+          vb
+        } else {
+          vc
+        }
+      } else {
+        vc
+      }
+    }
+    return (raw_v + beat_mod).clamp(min=1, max=127)
+  }
+
+  (base_vel + compute_beat_stress_delta(bar_pos, meter) + beat_mod).clamp(
+    min=1,
+    max=127,
+  )
+}
+
+///|
 /// Detect an opening pickup / anacrusis bar (where the music before the first `BarLine`
 /// is shorter than one full measure) and return the initial measure offset so the pickup
 /// lands on the upbeat and the first barline lands cleanly on Beat 1.

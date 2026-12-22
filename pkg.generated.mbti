@@ -38,7 +38,7 @@ pub fn parse_abc(String, strict? : Bool) -> AbcTune raise AbcError
 
 pub fn parse_abc_all(String, strict? : Bool) -> Array[AbcTune] raise AbcError
 
-pub fn parse_guitar_chord(StringView) -> GuitarChord?
+pub fn parse_guitar_chord(StringView, custom_chords? : Map[String, Array[Int32]]) -> GuitarChord?
 
 pub fn parse_key(StringView, line? : Int32) -> (KeySignature, Int32?) raise AbcError
 
@@ -51,6 +51,8 @@ pub fn parse_signed_int(StringView) -> Int32?
 pub fn parse_tempo(StringView, line? : Int32) -> Tempo raise AbcError
 
 pub fn parse_unit_length(StringView, line? : Int32) -> Rat raise AbcError
+
+pub fn resolve_tempered_midi_and_bend(DiatonicStep, Int32, Rat, transpose? : Int32, middle_c_pitch? : Int32, octave_cents? : Double, fifth_cents? : Double) -> (Int32, Int32)
 
 pub fn write_vlq(@buffer.Buffer, Int32) -> Unit
 
@@ -69,6 +71,7 @@ pub struct AbcTune {
   reference : Int32
   titles : Array[String]
   composer : String?
+  words : Array[String]
   part_order : Array[Char]
   meter : Meter
   unit_length : Rat
@@ -102,9 +105,11 @@ pub(all) enum Accidental {
   Sharp
   ThreeQuarterSharp
   DoubleSharp
+  Fractional(num~ : Int32, den~ : Int32)
 }
 pub fn Accidental::pitch_bend_value(Self) -> Int32
 pub fn Accidental::quarter_tones(Self) -> Int32
+pub fn Accidental::semitone_rat(Self) -> Rat
 pub fn Accidental::semitones(Self) -> Int32
 
 #derive(Eq, @debug.Debug, @json.ToJson)
@@ -129,6 +134,13 @@ pub struct ChordSpec {
   tied : Bool
 }
 
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub(all) enum ControlTarget {
+  Voice
+  Bass
+  Chord
+}
+
 #derive(Eq, Hash, @debug.Debug, @json.ToJson)
 pub(all) enum DiatonicStep {
   C
@@ -142,6 +154,7 @@ pub(all) enum DiatonicStep {
 pub fn DiatonicStep::fifths_index(Self) -> Int32
 pub fn DiatonicStep::from_abc_char(Char) -> (Self, Int32)?
 pub fn DiatonicStep::index(Self) -> Int32
+pub fn DiatonicStep::octave_fifths_shift(Self) -> Int32
 pub fn DiatonicStep::semitone_offset(Self) -> Int32
 
 #derive(Eq, @debug.Debug, @json.ToJson)
@@ -175,12 +188,39 @@ pub(all) enum InlineField {
   MidiProgram(Int32)
   MidiChannel(Int32)
   MidiTranspose(Int32)
+  MidiRTranspose(Int32)
+  MidiMiddleC(Int32)
   MidiVelocity(Int32)
+  MidiControl(target~ : ControlTarget, controller~ : Int32, value~ : Int32)
+  MidiPitchBend(target~ : ControlTarget, value~ : Int32)
+  MidiPortamento(Int32)
   MidiDrumMap(pitch~ : PitchSpec, midi_note~ : Int32)
   PercussionMode(Bool)
   GChordEnable(Bool)
   GChordPattern(String)
   GChordProgram(Int32)
+  GChordProgramOctave(prog~ : Int32, octave~ : Int32)
+  GChordBassProgram(prog~ : Int32, octave~ : Int32)
+  GChordBassVol(Int32)
+  GChordChordVol(Int32)
+  GChordBars(Int32)
+  ChordName(name~ : String, intervals~ : Array[Int32])
+  DrumEnable(Bool)
+  DrumPattern(pattern~ : String, drums~ : Array[Int32], velocities~ : Array[Int32])
+  DrumBars(Int32)
+  DroneEnable(Bool)
+  DroneConfig(program~ : Int32, pitch1~ : Int32, pitch2~ : Int32, vel1~ : Int32, vel2~ : Int32)
+  BeatConfig(a~ : Int32, b~ : Int32, c~ : Int32, n~ : Int32)
+  BeatString(String)
+  BeatAccents(Bool)
+  BeatMod(Int32)
+  StressModel(Int32)
+  TemperamentLinear(octave_cents~ : Double, fifth_cents~ : Double)
+  TemperamentNormal
+  GraceFraction(Rat)
+  GraceDivider(Int32)
+  FermataFixed(Bool)
+  ExpandOrnaments(Bool)
   NormalGate(Int32)
 }
 
@@ -192,9 +232,11 @@ pub struct KeySignature {
   fifths : Int32
   is_none : Bool
   step_alterations : Array[Int32]
+  step_micro_alterations : Array[Rat]
 }
 pub fn KeySignature::alteration_for(Self, DiatonicStep) -> Int32
 pub fn KeySignature::c_major() -> Self
+pub fn KeySignature::micro_alteration_for(Self, DiatonicStep) -> Rat
 pub fn KeySignature::midi_fifths(Self) -> Int32
 pub fn KeySignature::new(DiatonicStep, tonic_accidental? : Int32, mode? : Mode) -> Self
 pub fn KeySignature::none() -> Self
@@ -346,6 +388,7 @@ pub fn Rat::is_positive(Self) -> Bool
 pub fn Rat::is_zero(Self) -> Bool
 pub fn Rat::new(Int64, Int64) -> Self
 pub fn Rat::one() -> Self
+pub fn Rat::to_double(Self) -> Double
 pub fn Rat::to_ticks(Self, Int32) -> Int32
 pub fn Rat::zero() -> Self
 pub impl Add for Rat
@@ -400,9 +443,11 @@ pub(all) enum VoiceElement {
   Pedal(Bool)
   NavMarker(NavKind)
   LyricSyllable(String)
+  VerseLyric(verse~ : Int32, total_verses~ : Int32, text~ : String)
   BarLine
   RepeatStart
   RepeatEnd
+  RepeatEndCount(Int32)
   Ending(Array[Int32])
   Dynamic(Int32)
   Annotation(String)

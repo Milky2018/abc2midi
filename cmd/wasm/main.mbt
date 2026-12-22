@@ -1,5 +1,5 @@
 ///|
-let input_buf : @buffer.Buffer = @buffer.Buffer(capacity=4096)
+let input_buf : @buffer.Buffer = Buffer(capacity=4096)
 
 ///|
 let output_midi : Ref[Bytes] = Ref(b"")
@@ -113,11 +113,13 @@ fn build_playback_json(
     }
 
     let bends : Array[(Int32, Int32)] = []
+    let cc7s : Array[(Int32, Int32)] = []
     let cc11s : Array[(Int32, Int32)] = []
     let pedals : Array[(Int32, Bool)] = []
     for ev in trk.events {
       match ev.kind {
         PitchBend(value~, ..) => bends.push((ev.tick, value))
+        ControlChange(controller=7, value~, ..) => cc7s.push((ev.tick, value))
         ControlChange(controller=11, value~, ..) => cc11s.push((ev.tick, value))
         ControlChange(controller=64, value~, ..) =>
           pedals.push((ev.tick, value >= 64))
@@ -125,6 +127,7 @@ fn build_playback_json(
       }
     }
     bends.sort_by((a, b) => a.0.compare(b.0))
+    cc7s.sort_by((a, b) => a.0.compare(b.0))
     cc11s.sort_by((a, b) => a.0.compare(b.0))
     pedals.sort_by((a, b) => a.0.compare(b.0))
 
@@ -144,8 +147,9 @@ fn build_playback_json(
         extend_pedal_tick(pedals, raw_off, max_tick)
       }
       let bend = lookup_step_int(bends, n.start_tick, 8192)
+      let cc7 = lookup_step_int(cc7s, n.start_tick, 100)
       let cc11 = lookup_step_int(cc11s, n.start_tick, 100)
-      let eff_vel = (n.velocity * cc11 / 100).clamp(min=1, max=127)
+      let eff_vel = (n.velocity * cc11 / 100 * cc7 / 100).clamp(min=1, max=127)
       let n_obj : Map[String, Json] = Map::from_array([
         ("start_tick", Json::number(n.start_tick.to_double())),
         ("duration_ticks", Json::number(n.duration_ticks.to_double())),

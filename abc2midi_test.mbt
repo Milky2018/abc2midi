@@ -575,3 +575,208 @@ test "pure MoonBit WAV synthesis, bar-length linter, and permissive warning reco
   let messy_midi = @abc2midi.compile_tune_to_midi(messy)
   assert_eq(pitches_of_voice(messy_midi, 1), [60, 62, 64, 65])
 }
+
+///|
+test "ABC 2.1 m: static & transposing macros, U: user symbols, and file-header inheritance" {
+  // File header before X:1 defines transposing macro `~n2 = (3o/n/m/ n`, static macro `Q = C E G`,
+  // and custom user symbol `U: u = !staccato!` + `U: T = !none!` disabling built-in trill!
+  let macro_book =
+    #|m: ~n2 = (3o/n/m/ n
+    #|m: Q = C E G
+    #|U: u = !staccato!
+    #|U: T = !none!
+    #|
+    #|X:1
+    #|T:Tune One
+    #|M:4/4
+    #|L:1/4
+    #|K:C
+    #|~G2 ~c'2 |
+    #|
+    #|X:2
+    #|T:Tune Two
+    #|M:4/4
+    #|L:1/4
+    #|K:C
+    #|Q uD | Tc4 |
+  let tunes = @abc2midi.parse_abc_all(macro_book)
+  assert_eq(tunes.length(), 2)
+
+  // X:1: `~G2` -> `(3A/G/F/ G` ([69, 67, 65, 67]), `~c'2` -> `(3d'/c'/b/ c'` ([86, 84, 83, 84])
+  let m1 = @abc2midi.compile_tune_to_midi(tunes[0])
+  assert_eq(pitches_of_voice(m1, 1), [69, 67, 65, 67, 86, 84, 83, 84])
+
+  // X:2: `Q uD` -> `C E G !staccato!D` ([60, 64, 67, 62] where D is staccato 240 ticks);
+  // `Tc4` has `T` disabled by `U: T = !none!`, so it compiles to a single plain whole note `c4` (72)!
+  let m2 = @abc2midi.compile_tune_to_midi(tunes[1])
+  assert_eq(pitches_of_voice(m2, 1), [60, 64, 67, 62, 72])
+  assert_eq(m2.tracks[1].notes[3].duration_ticks, 240)
+}
+
+///|
+test "multi-verse w: lyrics across repeats, multi-colon ::|, and W: song words" {
+  let song =
+    #|X:1
+    #|T:Multi-Verse Folk Song
+    #|M:4/4
+    #|L:1/4
+    #|K:C
+    #||: C D E F |
+    #|w: One two three four,
+    #|w: Five six sev'n eight,
+    #|G2 c2 :|
+    #|w: Sing on!
+    #|W: Additional printed stanza at the bottom
+  let midi = @abc2midi.compile_abc_to_midi(song)
+  let texts : Array[String] = []
+  for item in midi.tracks[1].lyrics {
+    texts.push(item.text)
+  }
+  // Pass 1 sings Verse 1 + Refrain ("Sing on!"); Pass 2 switches to Verse 2 + Refrain ("Sing on!")!
+  assert_eq(texts, [
+    "One ", "two ", "three ", "four, ", "Sing ", "on! ", "Five ", "six ", "sev'n ",
+    "eight, ", "Sing ", "on! ",
+  ])
+
+  // `::|` (2 leading colons) plays 3 passes
+  let triple = @abc2midi.compile_abc_to_midi("L:1/4\nK:C\n|: C D ::|")
+  assert_eq(pitches_of_voice(triple, 1), [60, 62, 60, 62, 60, 62])
+}
+
+///|
+test "C abc2midi split bassprog, weighted gchord arpeggios, chordname, drum, and drone" {
+  let band =
+    #|X:1
+    #|T:Full C abc2midi Auto-Band
+    #|M:4/4
+    #|L:1/4
+    #|%%MIDI chordname q4 0 5 10
+    #|%%MIDI bassprog 32
+    #|%%MIDI chordprog 24
+    #|%%MIDI bassvol 104
+    #|%%MIDI chordvol 76
+    #|%%MIDI gchord f2ghGH
+    #|%%MIDI drum d2zd 36 38 112 94
+    #|%%MIDI drumon
+    #|%%MIDI drone 70 48 36 82 78
+    #|%%MIDI droneon
+    #|K:C
+    #|"Cq4" c d e f | "G" g a b c' |
+  let midi = @abc2midi.compile_abc_to_midi(band)
+  // Tracks: 0=Conductor, 1=Melody, 2=GChord Accompaniment (24), 3=GChord Bass (32), 4=Drum Accompaniment (Ch 10), 5=Drone Accompaniment (70)
+  assert_eq(midi.tracks.length(), 6)
+  assert_eq(midi.tracks[2].name, "GChord Accompaniment")
+  assert_eq(midi.tracks[2].program, Some(24))
+  assert_eq(midi.tracks[3].name, "GChord Bass")
+  assert_eq(midi.tracks[3].program, Some(32))
+  assert_true(midi.tracks[2].channel != midi.tracks[3].channel)
+  assert_eq(midi.tracks[2].notes[0].velocity, 76)
+  assert_eq(midi.tracks[3].notes[0].velocity, 104)
+
+  // Verify `Cq4` custom chord `[0, 5, 10]` -> C(0), F(5), Bb(10) -> upper voicing `[58, 60, 65]`
+  // `g` plays 58, `h` plays 60 on Chord track; `G` plays 58-12=46, `H` plays 60-12=48 on Bass track!
+  assert_eq(pitches_of_voice(midi, 2), [58, 60, 55, 59])
+  assert_eq(pitches_of_voice(midi, 3), [36, 46, 48, 43, 43, 47])
+
+  // Automated drum track on Channel 10 (0-based channel 9): 2 hits per bar * 2 bars = 4 hits (`36, 38, 36, 38`)
+  assert_eq(midi.tracks[4].name, "Drum Accompaniment")
+  assert_eq(midi.tracks[4].channel, Some(9))
+  assert_eq(pitches_of_voice(midi, 4), [36, 38, 36, 38])
+  assert_eq(velocities_of_voice(midi, 4), [112, 94, 112, 94])
+
+  // Continuous drone track sustains across both bars as 2 unbroken pipes (`48` and `36`, duration = 3840 ticks)
+  assert_eq(midi.tracks[5].name, "Drone Accompaniment")
+  assert_eq(midi.tracks[5].program, Some(70))
+  assert_eq(midi.tracks[5].notes.length(), 2)
+  assert_eq(midi.tracks[5].notes[0].duration_ticks, 3840)
+
+  // Verify `%%MIDI drum` WITHOUT `%%MIDI drumon` stays silent (exact C abc2midi rule)
+  let silent_drum = @abc2midi.compile_abc_to_midi(
+    "M:4/4\nL:1/4\n%%MIDI drum d2zd 36 38 100 90\nK:C\nC D E F |",
+  )
+  assert_eq(silent_drum.tracks.length(), 2)
+}
+
+///|
+test "arbitrary rational microtones, K: key microtones, and temperamentlinear meantone tuning" {
+  // Maqam-style key microtone `K:D _/B` + arbitrary rational accidentals `^1/3F` and `_2/5E`
+  let maqam = @abc2midi.compile_abc_to_midi(
+    "M:4/4\nL:1/4\nK:D _/B\nB ^1/3F _2/5E =B |",
+    beat_stress=false,
+  )
+  let bends : Array[Int32] = []
+  for ev in maqam.tracks[1].events {
+    if ev.kind is PitchBend(value~, ..) {
+      bends.push(value)
+    }
+  }
+  // B in K:D _/B -> -1/2 semitone (6144); ^1/3F -> +1/3 semitone (8192 + 1365 = 9557);
+  // _2/5E -> -2/5 semitone (8192 - 1638 = 6554); =B -> 8192
+  assert_eq(bends, [6144, 9557, 6554, 8192])
+
+  // Quarter-comma meantone (`%%MIDI temperamentlinear 1200.0 696.5784`):
+  // C4 = 0 cents (bend 8192), E4 = 4*696.5784 - 2400 = 386.3136 cents (-13.686 cents -> bend ~7631, pure 5:4 major third!)
+  let meantone = @abc2midi.compile_abc_to_midi(
+    "M:4/4\nL:1/4\n%%MIDI temperamentlinear 1200.0 696.5784\nK:C\nC E |",
+  )
+  let mt_bends : Array[Int32] = []
+  for ev in meantone.tracks[1].events {
+    if ev.kind is PitchBend(value~, ..) {
+      mt_bends.push(value)
+    }
+  }
+  assert_eq(mt_bends[0], 7631)
+}
+
+///|
+test "beat/beatstring/beatmod, stressmodel 2 swing micro-timing, rtranspose/c, grace, and controllers" {
+  // beatstring `fpmp` with custom `beat 116 96 72 1` and `beatmod 4` -> [120, 76, 100, 76]
+  let bs = @abc2midi.compile_abc_to_midi(
+    "M:4/4\nL:1/4\n%%MIDI beat 116 96 72 1\n%%MIDI beatstring fpmp\n%%MIDI beatmod 4\nK:C\nC D E F |",
+  )
+  assert_eq(velocities_of_voice(bs, 1), [120, 76, 100, 76])
+
+  // Phil Taylor / Barfly `%%MIDI stressmodel 2`: stretches strong 8ths and compresses weak 8ths
+  // while keeping Bar 2 Beat 1 locked at exact tick 1920!
+  let swing = @abc2midi.compile_abc_to_midi(
+    "M:4/4\nL:1/8\n%%MIDI stressmodel 2\nK:C\nC D E F G A B c | d4 |",
+    normal_gate_percent=100,
+  )
+  let s_notes = swing.tracks[1].notes
+  assert_true(s_notes[0].duration_ticks > s_notes[1].duration_ticks)
+  assert_true(s_notes[2].duration_ticks > s_notes[3].duration_ticks)
+  assert_eq(s_notes[8].start_tick, 1920)
+
+  // `transpose 2` + `rtranspose 3` + `c 48` (-12) = net -7 semitones (C4 60 -> F3 53)
+  // Plus `gracedivider 8`, `control 7 95`, `portamento 40`, `noexpand`
+  let ctl_abc =
+    #|M:4/4
+    #|L:1/4
+    #|%%MIDI transpose 2
+    #|%%MIDI rtranspose 3
+    #|%%MIDI c 48
+    #|%%MIDI gracedivider 8
+    #|%%MIDI control 7 95
+    #|%%MIDI portamento 40
+    #|%%MIDI noexpand
+    #|K:C
+    #|{d}C2 !trill!D2 |
+  let ctl_midi = @abc2midi.compile_abc_to_midi(ctl_abc, normal_gate_percent=100)
+  let c_notes = ctl_midi.tracks[1].notes
+  // `noexpand` keeps `!trill!D2` as 1 single note; `{d}` steals L/8 = 60 ticks from `C2` (960 -> 60 + 900)
+  assert_eq(c_notes.length(), 3)
+  assert_eq(c_notes[0].duration_ticks, 60)
+  assert_eq(c_notes[1].pitch, 53)
+  assert_eq(c_notes[1].duration_ticks, 900)
+  assert_eq(c_notes[2].pitch, 55)
+  let mut saw_cc7 = false
+  let mut saw_porta = false
+  for ev in ctl_midi.tracks[1].events {
+    match ev.kind {
+      ControlChange(controller=7, value=95, ..) => saw_cc7 = true
+      ControlChange(controller=5, value=40, ..) => saw_porta = true
+      _ => ()
+    }
+  }
+  assert_true(saw_cc7 && saw_porta)
+}
