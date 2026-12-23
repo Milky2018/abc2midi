@@ -1,4 +1,4 @@
-import { WebMidiSynth, gmProgramName } from "./synth.js?v=0.1.3";
+import { WebMidiSynth, gmProgramName } from "./synth.js?v=0.1.4";
 
 const PRESETS = {
   greensleeves: `X:1
@@ -728,7 +728,7 @@ async function bootWasmGc() {
   updateLineNumbers();
 
   try {
-    const resp = await fetch("./abc2midi.wasm?v=0.1.3");
+    const resp = await fetch("./abc2midi.wasm?v=0.1.4");
     if (!resp.ok) {
       throw new Error(`HTTP ${resp.status} loading abc2midi.wasm`);
     }

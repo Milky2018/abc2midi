@@ -83,7 +83,7 @@ async fn log_line(
 async fn main {
   let cmd = @argparse.Command(
     "abc2midi",
-    version="0.1.0",
+    version="0.1.1",
     about="Compile ABC 2.1 music notation (.abc or '-' stdin) into Standard MIDI (.mid) and Stereo WAV (.wav)",
     arg_required_else_help=true,
     flags=[
