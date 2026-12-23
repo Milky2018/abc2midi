@@ -447,6 +447,10 @@ fn synthesize_gchord_tracks(
     }
   }
 
+  let mut cached_pat_str = ""
+  let mut cached_steps : Array[PatternStep] = []
+  let mut cached_total_units = 0
+
   for idx, seg in segments {
     let raw_seg_end = if idx + 1 < segments.length() {
       segments[idx + 1].start_time
@@ -485,7 +489,14 @@ fn synthesize_gchord_tracks(
       Some(p) if p != "" => p
       _ => default_gchord_pattern(seg.meter)
     }
-    let (steps, total_units) = parse_weighted_pattern(pat_str)
+    if pat_str != cached_pat_str {
+      let (parsed_steps, parsed_units) = parse_weighted_pattern(pat_str)
+      cached_pat_str = pat_str
+      cached_steps = parsed_steps
+      cached_total_units = parsed_units
+    }
+    let steps = cached_steps
+    let total_units = cached_total_units
     if steps.length() == 0 || total_units <= 0 {
       continue
     }
@@ -498,9 +509,14 @@ fn synthesize_gchord_tracks(
     }
 
     let raw_upper = seg.chord.upper_voicing()
-    let upper : Array[Int32] = []
-    for p in raw_upper {
-      upper.push((p + seg.chord_octave * 12).clamp(min=0, max=127))
+    let upper : Array[Int32] = if seg.chord_octave == 0 {
+      raw_upper
+    } else {
+      let shifted : Array[Int32] = []
+      for p in raw_upper {
+        shifted.push((p + seg.chord_octave * 12).clamp(min=0, max=127))
+      }
+      shifted
     }
     let bass_vel_base = match seg.bass_vol {
       Some(bv) => bv.clamp(min=1, max=127)

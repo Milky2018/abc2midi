@@ -511,18 +511,49 @@ async fn main {
     }
   }
 
-  let summary = @abc2midi.inspect_midi_bytes(bytes) catch {
-    err => {
-      log_line("\{err}", to_stderr=true)
-      @env.exit(1)
+  if !quiet || show_info {
+    let mut note_count = 0
+    let mut lyric_count = 0
+    for trk in midi.tracks {
+      note_count += trk.notes.length()
+      lyric_count += trk.lyrics.length()
+    }
+    if !quiet {
+      let dur = format_duration(midi.duration_seconds())
+      log_line(
+        "Compiled X:\{selected_tune.reference} \"\{selected_tune.title()}\" -> \{out_path} (\{bytes.length()} bytes, \{note_count} notes, \{dur})",
+        to_stderr=out_is_stdout,
+      )
+    }
+    if show_info {
+      log_line(
+        "  Format: SMF Format \{midi.format}, \{midi.ticks_per_quarter} ticks/quarter",
+        to_stderr=out_is_stdout,
+      )
+      log_line("  Tracks: \{midi.tracks.length()}", to_stderr=out_is_stdout)
+      if lyric_count > 0 {
+        log_line(
+          "  Lyrics: \{lyric_count} synced syllable(s)",
+          to_stderr=out_is_stdout,
+        )
+      }
+      for t_idx in 0..<midi.tracks.length() {
+        let trk = midi.tracks[t_idx]
+        if midi.format == 1 && t_idx == 0 {
+          continue
+        }
+        let ch_disp = trk.channel.unwrap_or(0) + 1
+        let prog_label = match trk.program {
+          Some(p) => "GM program \{p}"
+          None => "Percussion Drum Kit"
+        }
+        log_line(
+          "    Track \{t_idx} [\{trk.name}]: channel \{ch_disp}, \{prog_label}, \{trk.notes.length()} notes",
+          to_stderr=out_is_stdout,
+        )
+      }
     }
   }
-  let dur = format_duration(midi.duration_seconds())
-  log_line(
-    "Compiled X:\{selected_tune.reference} \"\{selected_tune.title()}\" -> \{out_path} (\{bytes.length()} bytes, \{summary.note_on_count} notes, \{dur})",
-    to_stderr=out_is_stdout,
-    quiet~,
-  )
 
   if matches.values.get("wav") is Some(wav_arr) &&
     wav_arr.get(0) is Some(wav_path) {
@@ -541,34 +572,5 @@ async fn main {
       to_stderr=out_is_stdout,
       quiet~,
     )
-  }
-
-  if show_info {
-    log_line(
-      "  Format: SMF Format \{summary.format}, \{summary.ticks_per_quarter} ticks/quarter",
-      to_stderr=out_is_stdout,
-    )
-    log_line("  Tracks: \{summary.track_count}", to_stderr=out_is_stdout)
-    if summary.lyrics.length() > 0 {
-      log_line(
-        "  Lyrics: \{summary.lyrics.length()} synced syllable(s)",
-        to_stderr=out_is_stdout,
-      )
-    }
-    for t_idx in 0..<midi.tracks.length() {
-      let trk = midi.tracks[t_idx]
-      if midi.format == 1 && t_idx == 0 {
-        continue
-      }
-      let ch_disp = trk.channel.unwrap_or(0) + 1
-      let prog_label = match trk.program {
-        Some(p) => "GM program \{p}"
-        None => "Percussion Drum Kit"
-      }
-      log_line(
-        "    Track \{t_idx} [\{trk.name}]: channel \{ch_disp}, \{prog_label}, \{trk.notes.length()} notes",
-        to_stderr=out_is_stdout,
-      )
-    }
   }
 }

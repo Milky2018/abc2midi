@@ -32,7 +32,13 @@ pub fn Rat::new(num : Int64, den : Int64) -> Rat {
   if num == 0L {
     return { num: 0L, den: 1L, }
   }
+  if den == 1L {
+    return { num, den: 1L, }
+  }
   let (n, d) = if den < 0L { (-num, -den) } else { (num, den) }
+  if d == 1L {
+    return { num: n, den: 1L, }
+  }
   let g = gcd64(n, d)
   { num: n / g, den: d / g, }
 }
@@ -91,21 +97,45 @@ pub fn Rat::to_ticks(self : Rat, whole_note_ticks : Int32) -> Int32 {
 
 ///|
 pub impl Add for Rat with fn add(self : Rat, other : Rat) -> Rat {
+  if other.num == 0L {
+    return self
+  }
+  if self.num == 0L {
+    return other
+  }
+  if self.den == other.den {
+    return Rat::new(self.num + other.num, self.den)
+  }
   Rat::new(self.num * other.den + other.num * self.den, self.den * other.den)
 }
 
 ///|
 pub impl Sub for Rat with fn sub(self : Rat, other : Rat) -> Rat {
+  if other.num == 0L {
+    return self
+  }
+  if self.den == other.den {
+    return Rat::new(self.num - other.num, self.den)
+  }
   Rat::new(self.num * other.den - other.num * self.den, self.den * other.den)
 }
 
 ///|
 pub impl Mul for Rat with fn mul(self : Rat, other : Rat) -> Rat {
+  if (other.num == 1L && other.den == 1L) || self.num == 0L {
+    return self
+  }
+  if (self.num == 1L && self.den == 1L) || other.num == 0L {
+    return other
+  }
   Rat::new(self.num * other.num, self.den * other.den)
 }
 
 ///|
 pub impl Div for Rat with fn div(self : Rat, other : Rat) -> Rat {
+  if other.num == 1L && other.den == 1L {
+    return self
+  }
   Rat::new(self.num * other.den, self.den * other.num)
 }
 

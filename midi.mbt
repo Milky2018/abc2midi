@@ -1,15 +1,28 @@
 ///|
-/// Write a non-negative integer as a MIDI Variable-Length Quantity (7 bits per byte, MSB continuation).
+/// Write a non-negative integer as a MIDI Variable-Length Quantity (7 bits per byte, MSB continuation)
+/// directly into `buf` with zero heap allocations.
 fn write_vlq(buf : @buffer.Buffer, value : Int32) -> Unit {
   let v = if value < 0 { 0 } else { value }
-  let bytes : Array[Byte] = [(v & 0x7F).to_byte()]
-  let mut rem = v >> 7
-  while rem > 0 {
-    bytes.push(((rem & 0x7F) | 0x80).to_byte())
-    rem = rem >> 7
-  }
-  for i = bytes.length() - 1; i >= 0; i = i - 1 {
-    buf.write_byte(bytes[i])
+  if v < 0x80 {
+    buf.write_byte(v.to_byte())
+  } else if v < 0x4000 {
+    buf.write_byte((((v >> 7) & 0x7F) | 0x80).to_byte())
+    buf.write_byte((v & 0x7F).to_byte())
+  } else if v < 0x20_0000 {
+    buf.write_byte((((v >> 14) & 0x7F) | 0x80).to_byte())
+    buf.write_byte((((v >> 7) & 0x7F) | 0x80).to_byte())
+    buf.write_byte((v & 0x7F).to_byte())
+  } else if v < 0x1000_0000 {
+    buf.write_byte((((v >> 21) & 0x7F) | 0x80).to_byte())
+    buf.write_byte((((v >> 14) & 0x7F) | 0x80).to_byte())
+    buf.write_byte((((v >> 7) & 0x7F) | 0x80).to_byte())
+    buf.write_byte((v & 0x7F).to_byte())
+  } else {
+    buf.write_byte((((v >> 28) & 0x07) | 0x80).to_byte())
+    buf.write_byte((((v >> 21) & 0x7F) | 0x80).to_byte())
+    buf.write_byte((((v >> 14) & 0x7F) | 0x80).to_byte())
+    buf.write_byte((((v >> 7) & 0x7F) | 0x80).to_byte())
+    buf.write_byte((v & 0x7F).to_byte())
   }
 }
 
@@ -163,37 +176,69 @@ fn encode_event_payload(
 
 ///|
 fn encode_track_chunk(track : MidiTrack, use_running : Bool) -> Bytes {
-  let indexed : Array[(Int32, MidiEvent)] = []
-  for idx, ev in track.events {
-    indexed.push((idx, ev))
-  }
-  indexed.sort_by((a, b) => {
-    let (idx_a, ev_a) = a
-    let (idx_b, ev_b) = b
-    if ev_a.tick != ev_b.tick {
-      ev_a.tick.compare(ev_b.tick)
-    } else {
-      let pa = event_priority(ev_a.kind)
-      let pb = event_priority(ev_b.kind)
-      if pa != pb {
-        pa.compare(pb)
-      } else {
-        idx_a.compare(idx_b)
-      }
-    }
-  })
-
-  let body = @buffer.Buffer(capacity=indexed.length() * 6 + 16)
+  let events = track.events
+  let n = events.length()
+  let body = @buffer.Buffer(capacity=n * 4 + 32)
   let running_status = Ref(0)
   let mut last_tick = 0
-  for pair in indexed {
-    let (_, ev) = pair
-    let tick = if ev.tick < last_tick { last_tick } else { ev.tick }
-    let delta = tick - last_tick
-    write_vlq(body, delta)
-    encode_event_payload(body, ev.kind, running_status, use_running)
-    last_tick = tick
+
+  if n > 0 && n < 0x0800_0000 {
+    // Pack `(tick: 31b) << 31 | (priority: 4b) << 27 | (index: 27b)` into an unboxed
+    // `FixedArray[UInt64]` for zero-tuple-allocation stable sorting.
+    let keys : FixedArray[UInt64] = FixedArray::make(n, 0UL)
+    let mut already_sorted = true
+    let mut prev_key = 0UL
+    for idx, ev in events {
+      let t = (if ev.tick < 0 { 0 } else { ev.tick })
+        .reinterpret_as_uint()
+        .to_uint64()
+      let p = event_priority(ev.kind).reinterpret_as_uint().to_uint64()
+      let key = (t << 31) | (p << 27) | idx.reinterpret_as_uint().to_uint64()
+      keys[idx] = key
+      if key < prev_key {
+        already_sorted = false
+      }
+      prev_key = key
+    }
+    if !already_sorted {
+      keys.sort()
+    }
+    for key in keys {
+      let ev = events[(key & 0x07FF_FFFFUL).to_int()]
+      let tick = if ev.tick < last_tick { last_tick } else { ev.tick }
+      write_vlq(body, tick - last_tick)
+      encode_event_payload(body, ev.kind, running_status, use_running)
+      last_tick = tick
+    }
+  } else if n > 0 {
+    let indexed : Array[(Int32, MidiEvent)] = []
+    for idx, ev in events {
+      indexed.push((idx, ev))
+    }
+    indexed.sort_by((a, b) => {
+      let (idx_a, ev_a) = a
+      let (idx_b, ev_b) = b
+      if ev_a.tick != ev_b.tick {
+        ev_a.tick.compare(ev_b.tick)
+      } else {
+        let pa = event_priority(ev_a.kind)
+        let pb = event_priority(ev_b.kind)
+        if pa != pb {
+          pa.compare(pb)
+        } else {
+          idx_a.compare(idx_b)
+        }
+      }
+    })
+    for pair in indexed {
+      let (_, ev) = pair
+      let tick = if ev.tick < last_tick { last_tick } else { ev.tick }
+      write_vlq(body, tick - last_tick)
+      encode_event_payload(body, ev.kind, running_status, use_running)
+      last_tick = tick
+    }
   }
+
   // Standard MIDI End-of-Track meta event (`00 FF 2F 00`)
   body.write_byte(0x00)
   body.write_byte(0xFF)
@@ -269,7 +314,11 @@ pub fn MidiFile::to_bytes(
   self : MidiFile,
   running_status~ : Bool = false,
 ) -> Bytes {
-  let out = @buffer.Buffer(capacity=1024)
+  let mut est_events = 0
+  for track in self.tracks {
+    est_events += track.events.length()
+  }
+  let out = @buffer.Buffer(capacity=est_events * 4 + 64)
   out.write_bytesview(b"MThd")
   out.write_int_be(6)
   out.write_uint16_be(self.format.to_uint16())

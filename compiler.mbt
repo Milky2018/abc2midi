@@ -641,9 +641,11 @@ fn resolve_pitch_and_bend_in_bar(
       r
     }
     None =>
-      match bar_micro_alts.get((pitch.step, pitch.octave)) {
-        Some(mem_r) => mem_r
-        None => key.micro_alteration_for(pitch.step)
+      if !bar_micro_alts.is_empty() &&
+        bar_micro_alts.get((pitch.step, pitch.octave)) is Some(mem_r) {
+        mem_r
+      } else {
+        key.micro_alteration_for(pitch.step)
       }
   }
   let (midi_p, auto_bend) = resolve_tempered_midi_and_bend(
@@ -1375,8 +1377,12 @@ pub fn compile_tune_to_midi(
           time_whole = overlay_anchor
           bar_pos = overlay_anchor_bar_pos
           overlay_layer += 1
-          bar_accidentals.clear()
-          bar_micro_alts.clear()
+          if !bar_accidentals.is_empty() {
+            bar_accidentals.clear()
+          }
+          if !bar_micro_alts.is_empty() {
+            bar_micro_alts.clear()
+          }
         }
         BarLine => {
           if overlay_max_time > time_whole {
@@ -1391,8 +1397,12 @@ pub fn compile_tune_to_midi(
             None,
             flush_all=false,
           )
-          bar_accidentals.clear()
-          bar_micro_alts.clear()
+          if !bar_accidentals.is_empty() {
+            bar_accidentals.clear()
+          }
+          if !bar_micro_alts.is_empty() {
+            bar_micro_alts.clear()
+          }
           bar_pos = Rat::zero()
           current_bar_start = time_whole
           if gchord_bars <= 1 {
