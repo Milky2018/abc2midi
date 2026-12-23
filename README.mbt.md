@@ -1,25 +1,78 @@
 # abc2midi
 
-A zero-dependency [MoonBit](https://www.moonbitlang.com) library, CLI compiler, offline **Stereo WAV Synthesizer**, and **WebAssembly (`wasm-gc`) Browser Studio** that translates **ABC 2.1 music notation** (`.abc`) into expressive **Standard MIDI Files** (`.mid`, SMF Format 1) and **16-bit Stereo `.wav` audio**.
+A zero-dependency [MoonBit](https://www.moonbitlang.com) library, CLI compiler, offline **Stereo WAV Synthesizer**, and **WebAssembly (`wasm-gc`) Browser Studio** that compiles **ABC 2.1 music notation** (`.abc`) into expressive **Standard MIDI Files** (`.mid`, SMF Format 0 & 1) and **16-bit Stereo `.wav` audio**.
+
+- **Live Browser Studio**: [https://milky2018.github.io/abc2midi/](https://milky2018.github.io/abc2midi/)
+- **Package Registry**: [Milky2018/abc2midi on mooncakes.io](https://mooncakes.io/docs/Milky2018/abc2midi)
+
+## Installation
+
+Add the library to an existing MoonBit module:
+
+```bash
+moon add Milky2018/abc2midi
+```
+
+Or build the standalone native CLI compiler from source:
+
+```bash
+git clone https://github.com/Milky2018/abc2midi.git
+cd abc2midi
+moon build --target native --release cmd/main
+```
 
 ## Browser `wasm-gc` Studio
 
-The `web/` directory hosts a standalone browser playground powered directly by the compiled MoonBit `wasm-gc` binary (`cmd/wasm` -> `web/abc2midi.wasm`, zero host imports) paired with a polyphonic General-MIDI & Drum-Kit Web Audio synthesizer, live Piano Roll visualizer, synced Karaoke lyrics bar, measure-length linter, per-track Mute/Solo mixer, and one-click `.wav` & `.mid` export:
+Try it directly in your browser at **[https://milky2018.github.io/abc2midi/](https://milky2018.github.io/abc2midi/)**.
+
+The `web/` directory hosts a standalone playground powered by the compiled MoonBit `wasm-gc` binary (`cmd/wasm` -> `web/abc2midi.wasm`, ~54 KiB gzipped, zero host imports) paired with a polyphonic General-MIDI & Drum-Kit Web Audio synthesizer, live Piano Roll visualizer, synced Karaoke lyrics bar, measure-length linter, per-track Mute/Solo mixer, and one-click `.mid` & `.wav` export:
 
 ```bash
-# Build the wasm-gc module into web/abc2midi.wasm
+# Rebuild and size-optimize web/abc2midi.wasm
 bash scripts/build-web.sh
 
-# Serve locally and open http://localhost:8765
+# Serve locally at http://localhost:8765
 python3 -m http.server 8765 -d web
 ```
 
-## Complete Feature Matrix
+## Feature Matrix
 
-- **Musical Structure, Polyphony & Macros**: Multi-tune `.abc` tune books with file-header inheritance, **`m:` static & pitch-transposing macros** (`m: ~n3 = n{o}n{m}n`), **`U:` user-definable symbols** (`U: T = !trill!`), multi-voice (`V:1`, `V:2`, `[V:...]`), intra-measure **Voice Overlay (`&`)** counterpoint, header **`P:(AB)2C` part playback order** with `[P:A]` / `P:A` sections, repeats & voltas (`|:`, `:|`, `::`, `::|`, `|1`, `:|2`, `[1,3`), and **`D.C.` / `D.S.` / `Segno` (`S`) / `Fine` / `To Coda -> Coda` (`O`)** navigation jumps.
-- **Full C `abc2midi` Automated Band Accompaniment (`GChord` + `Drum` + `Drone`)**: Parses lead-sheet chord symbols and user-defined **`%%MIDI chordname`** intervals, synthesizing meter-aware or weighted multi-bar **`%%MIDI gchord` / `gchordbars`** patterns (including `f2` duration weights, `g/h/i/j` upper arpeggios, and `G/H/I/J` low-octave arpeggios), dual-channel **`%%MIDI bassprog` / `chordprog` / `bassvol` / `chordvol`** split Bass + Chord accompaniment, automated Channel 10 **`%%MIDI drum` / `drumon` / `drumbars`** drum patterns, and continuous two-pipe **`%%MIDI drone` / `droneon`** bagpipe/modal drones.
-- **Articulations, Ornaments, Stress Models & Controllers**: Legato slurs `(C D E)`, configurable breathing gate (`%%MIDI gate` / `trim`), portato `(.C .D)`, staccato `.C`, staccatissimo `!wedge!`, tenuto `!tenuto!`, accents `!accent!`, proportional or fixed `!fermata!` holds (`%%MIDI fermatafixed`), **`!rit.!` / `!rall.!` / `!accel.!` / `!atempo!` gradual tempo ramps**, **`%%MIDI grace` / `gracedivider`**, diatonic trills/mordents/turns/Celtic rolls/arpeggios (`%%MIDI expand` / `noexpand`), **`%%MIDI beat` / `beatstring` / `beatmod` / `nobeataccents`**, Phil Taylor / Barfly **`%%MIDI stressmodel 1 & 2`** (including intra-measure swing micro-timing), **`%%MIDI transpose` / `rtranspose` / `c`**, raw **`%%MIDI control` / `pitchbend` / `portamento`**, **crescendo/diminuendo hairpins (CC11)**, and **sustain pedal (CC64)**.
-- **Multi-Verse Lyrics, Percussion, Polyphonic Microtones & Linting**: Multi-verse aligned **`w:` lyrics** (automatically switching verses across `|: :|` repeats, `P:` parts, and `D.C.` jumps) plus `W:` song words, **`K:Hp`/`K:HP` Highland Bagpipe key signature**, **`clef=perc` & `%%MIDI drummap` Channel 10 Drum Kit**, **arbitrary rational microtones (`^/`, `_/`, `^1/3`, `_2/5` -> 14-bit `PitchBend`)** and **`%%MIDI temperamentlinear`** historical tuning with **automatic polyphonic chord channel splitting + RPN `00 00` sensitivity headers**, concert pitch retuning (**`--tuning <Hz>`**, e.g. Baroque `415 Hz`), **SMF Format 0 & Format 1 + Running Status compression**, bidirectional **`MidiFile::from_bytes`** decoding, pure-MoonBit **`MidiFile::to_wav_bytes`** stereo synthesis, source-located **`lint_tune`** (measure duration, cross-voice bar sync, mismatched ties, unclosed slurs), and **`--permissive`** recovery.
+| Category | Capabilities |
+| :--- | :--- |
+| **Structure & Polyphony** | Multi-tune `.abc` tune books with file-header inheritance; multi-voice (`V:1`, `[V:2]`) and intra-measure `&` voice overlay; `P:(AB)2C` part order; repeats & voltas (`\|:`, `:\|`, `::`, `::\|`, `\|1`, `[1,3`); `D.C.` / `D.S.` / `Segno` (`S`) / `Fine` / `Coda` (`O`) navigation; `m:` static & pitch-transposing macros and `U:` user symbols. |
+| **Auto-Accompaniment** | Full C `abc2midi`-compatible lead-sheet band: chord symbols + custom `%%MIDI chordname` intervals; meter-aware or weighted multi-bar `%%MIDI gchord` / `gchordbars` patterns (`f`, `c`, `b`, `g..j` upper & `G..J` bass arpeggios); split `bassprog` / `chordprog` / `bassvol` / `chordvol`; Channel 10 `%%MIDI drum` / `drumon` / `drumbars`; two-pipe `%%MIDI drone` / `droneon`. |
+| **Articulation & Ornaments** | Legato slurs `(C D E)`, configurable `%%MIDI gate` / `trim`, portato `(.C .D)`, staccato `.C`, staccatissimo `!wedge!`, tenuto `!tenuto!`, `!accent!`, proportional or fixed `!fermata!` (`%%MIDI fermatafixed`), `{g}` grace notes (`grace` / `gracedivider`), and diatonic trills, mordents, turns, Celtic rolls & chord `!arpeggio!` (`expand` / `noexpand`). |
+| **Dynamics, Stress & Tempo** | Metrical strong/weak beat accents; `%%MIDI beat` / `beatstring` / `beatmod` / `nobeataccents`; Phil Taylor / Barfly `%%MIDI stressmodel 1 & 2` (with swing micro-timing); `!pp!`..`!fff!` dynamics & `!<(!` / `!>(!` hairpins (`CC 11`); sustain pedal (`!ped!` / `!*!`, `CC 64`); gradual `!rit.!` / `!accel.!` / `!atempo!` tempo ramps; raw `control`, `pitchbend`, and `portamento`. |
+| **Microtones & Tuning** | Standard & Highland Bagpipe (`K:Hp` / `K:HP`) keys; arbitrary rational microtones (`^/`, `_/`, `^1/3`, `_2/5` -> 14-bit `PitchBend`) and `%%MIDI temperamentlinear` historical temperaments with automatic polyphonic chord channel splitting + RPN `00 00` sensitivity headers; concert pitch retuning (`--tuning <Hz>`, e.g. Baroque `415 Hz`); `transpose` / `rtranspose` / `c`. |
+| **Percussion & Lyrics** | Channel 10 `clef=perc` drum staff with `%%MIDI drummap` pitch remapping; multi-verse note-aligned `w:` lyrics (with `+:` & `\` continuations and automatic verse switching across repeats, `P:` parts, and `D.C.`) plus `W:` song words. |
+| **SMF, WAV & Linter** | SMF Format 1 (multi-track) & Format 0 (merged single-track); MIDI 1.0 Running Status compression; bidirectional `MidiFile::from_bytes` decoder; pure-MoonBit 44.1 kHz 16-bit Stereo `MidiFile::to_wav_bytes` synthesizer; source-located `lint_tune` (measure duration, cross-voice bar sync, mismatched ties, unclosed slurs) with numbered caret snippets; `--permissive` recovery. |
+
+## Library Usage
+
+```mbt check
+///|
+test "compile ABC with lyrics, GChord, & overlay, lint validation, and MIDI/WAV round-trip" {
+  let score =
+    #|X:1
+    #|T:Complete Demo
+    #|M:4/4
+    #|L:1/4
+    #|K:C
+    #|"C" (C D) .E G & C,2 E,2 |]
+    #|w: Sing a-long now!
+  let tune = @abc2midi.parse_abc(score)
+  inspect(@abc2midi.lint_tune(tune).length(), content="0")
+
+  let midi = @abc2midi.compile_tune_to_midi(tune)
+  let midi_bytes = midi.to_bytes(running_status=true)
+  let decoded = @abc2midi.MidiFile::from_bytes(midi_bytes)
+  inspect(decoded.tracks.length(), content="3")
+  inspect(decoded.tracks[1].lyrics.length(), content="4")
+
+  let wav_bytes = decoded.to_wav_bytes(sample_rate=22050)
+  assert_eq(wav_bytes[0:4], b"RIFF")
+}
+```
 
 ## CLI Usage
 
@@ -35,26 +88,4 @@ moon run cmd/main -- --check examples/twinkle_ensemble.abc
 
 # Unix stdin/stdout pipeline mode
 cat examples/greensleeves.abc | moon run cmd/main -- - -o - > piped.mid
-```
-
-## Library Usage
-
-```mbt check
-///|
-test "compile ABC with lyrics, GChord, & overlay, and bidirectional MIDI/WAV" {
-  let score =
-    #|X:1
-    #|T:Complete Demo
-    #|M:4/4
-    #|L:1/4
-    #|K:C
-    #|"C" (C D) .E G & C,2 E,2 |]
-    #|w: Sing a-long now!
-  let midi_bytes = @abc2midi.compile_abc_to_midi_bytes(score)
-  let decoded = @abc2midi.MidiFile::from_bytes(midi_bytes)
-  inspect(decoded.tracks.length(), content="3")
-  inspect(decoded.tracks[1].lyrics.length(), content="4")
-  let wav_bytes = decoded.to_wav_bytes(sample_rate=22050)
-  assert_eq(wav_bytes[0:4], b"RIFF")
-}
 ```
