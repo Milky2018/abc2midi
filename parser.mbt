@@ -1204,6 +1204,51 @@ fn attach_lyrics_to_slice(
 }
 
 ///|
+fn strip_verse_lyrics_from_slice(
+  elements : Array[VoiceElement],
+  spans : Array[SourceSpan],
+  start_idx : Int32,
+  target_verse : Int32,
+) -> Unit {
+  if start_idx < 0 || start_idx >= elements.length() {
+    return
+  }
+  let kept : Array[(VoiceElement, SourceSpan)] = []
+  for i in start_idx..<elements.length() {
+    let sp = spans.get(i).unwrap_or({ line: 1, col: 1, })
+    match elements[i] {
+      VerseLyric(verse~, ..) if verse == target_verse => ()
+      other => kept.push((other, sp))
+    }
+  }
+  while elements.length() > start_idx {
+    ignore(elements.pop())
+  }
+  while spans.length() > start_idx {
+    ignore(spans.pop())
+  }
+  for pair in kept {
+    let (e, sp) = pair
+    elements.push(e)
+    spans.push(sp)
+  }
+}
+
+///|
+fn is_post_note_nav(nav : NavKind) -> Bool {
+  match nav {
+    Segno | Coda => false
+    Fine
+    | DaCapo
+    | DaCapoAlFine
+    | DaCapoAlCoda
+    | DalSegno
+    | DalSegnoAlFine
+    | DalSegnoAlCoda => true
+  }
+}
+
+///|
 fn mark_last_element_tied(elements : Array[VoiceElement]) -> Unit {
   for idx = elements.length() - 1; idx >= 0; idx = idx - 1 {
     match elements[idx] {
@@ -1225,7 +1270,9 @@ fn mark_last_element_tied(elements : Array[VoiceElement]) -> Unit {
       | TempoChange(_)
       | Pedal(_)
       | LyricSyllable(_)
-      | VerseLyric(..) => continue
+      | VerseLyric(..)
+      | BrokenRhythm(..)
+      | NavMarker(_) => continue
       _ => break
     }
   }
@@ -1250,6 +1297,7 @@ priv struct TuneBuilder {
   mut in_body : Bool
   mut active_voice_id : String
   mut current_body_part : Char?
+  mut last_field_tag : Char?
   voice_order : Array[String]
   voice_defs : Map[String, VoiceDef]
   voice_elements : Map[String, Array[VoiceElement]]
@@ -1257,6 +1305,8 @@ priv struct TuneBuilder {
   voice_last_part : Map[String, Char]
   voice_last_line_start : Map[String, Int32]
   voice_last_lyric_verse : Map[String, Int32]
+  voice_last_lyric_raw : Map[String, String]
+  voice_pending_nav : Map[String, Array[NavKind]]
   header_fields : Array[InlineField]
   warnings : Array[AbcWarning]
   mut pending_global_program : Int32?
@@ -1285,6 +1335,7 @@ fn TuneBuilder::new(strict~ : Bool = true) -> TuneBuilder {
     in_body: false,
     active_voice_id: "1",
     current_body_part: None,
+    last_field_tag: None,
     voice_order: [],
     voice_defs: Map([]),
     voice_elements: Map([]),
@@ -1292,6 +1343,8 @@ fn TuneBuilder::new(strict~ : Bool = true) -> TuneBuilder {
     voice_last_part: Map([]),
     voice_last_line_start: Map([]),
     voice_last_lyric_verse: Map([]),
+    voice_last_lyric_raw: Map([]),
+    voice_pending_nav: Map([]),
     header_fields: [],
     warnings: [],
     pending_global_program: None,
@@ -1299,6 +1352,45 @@ fn TuneBuilder::new(strict~ : Bool = true) -> TuneBuilder {
     pending_global_transpose: 0,
     pending_global_velocity: None,
   }
+}
+
+///|
+fn TuneBuilder::emit_nav_marker(self : TuneBuilder, nav : NavKind) -> Unit {
+  if is_post_note_nav(nav) {
+    let q = match self.voice_pending_nav.get(self.active_voice_id) {
+      Some(existing) => existing
+      None => {
+        let fresh : Array[NavKind] = []
+        self.voice_pending_nav[self.active_voice_id] = fresh
+        fresh
+      }
+    }
+    q.push(nav)
+  } else {
+    self.ensure_voice(self.active_voice_id).push(NavMarker(nav))
+  }
+}
+
+///|
+fn TuneBuilder::flush_pending_nav(self : TuneBuilder, vid : String) -> Unit {
+  if self.voice_pending_nav.get(vid) is Some(q) && q.length() > 0 {
+    let elems = self.ensure_voice(vid)
+    for nav in q {
+      elems.push(NavMarker(nav))
+    }
+    q.clear()
+  }
+}
+
+///|
+fn TuneBuilder::started_music_voices(self : TuneBuilder) -> Array[String] {
+  let out : Array[String] = []
+  for vid in self.voice_order {
+    if self.voice_elements.get(vid) is Some(arr) && arr.length() > 0 {
+      out.push(vid)
+    }
+  }
+  out
 }
 
 ///|
@@ -1784,26 +1876,58 @@ fn TuneBuilder::apply_inline_or_body_field(
   match tag {
     'K' => {
       let (k, tr, is_perc) = parse_key_with_perc(value, line)
-      let elems = self.ensure_voice(self.active_voice_id)
-      elems.push(Field(Key(k, transpose=tr)))
-      if is_perc {
-        elems.push(Field(PercussionMode(true)))
-        elems.push(Field(MidiChannel(9)))
+      let started = self.started_music_voices()
+      if is_standalone_line && !is_perc && started.length() > 1 {
+        for vid in started {
+          self.flush_pending_nav(vid)
+          self.ensure_voice(vid).push(Field(Key(k, transpose=tr)))
+        }
+      } else {
+        self.flush_pending_nav(self.active_voice_id)
+        let elems = self.ensure_voice(self.active_voice_id)
+        elems.push(Field(Key(k, transpose=tr)))
+        if is_perc {
+          elems.push(Field(PercussionMode(true)))
+          elems.push(Field(MidiChannel(9)))
+        }
       }
+      self.last_field_tag = Some('K')
     }
     'M' => {
       let m = parse_meter(value, line~)
-      self.ensure_voice(self.active_voice_id).push(Field(Meter(m)))
+      let started = self.started_music_voices()
+      if is_standalone_line && started.length() > 1 {
+        for vid in started {
+          self.flush_pending_nav(vid)
+          self.ensure_voice(vid).push(Field(Meter(m)))
+        }
+      } else {
+        self.flush_pending_nav(self.active_voice_id)
+        self.ensure_voice(self.active_voice_id).push(Field(Meter(m)))
+      }
+      self.last_field_tag = Some('M')
     }
     'L' => {
       let l = parse_unit_length(value, line~)
+      self.flush_pending_nav(self.active_voice_id)
       self.ensure_voice(self.active_voice_id).push(Field(UnitLength(l)))
+      self.last_field_tag = Some('L')
     }
     'Q' => {
       let q = parse_tempo(value, line~)
-      self.ensure_voice(self.active_voice_id).push(Field(Tempo(q)))
+      let started = self.started_music_voices()
+      if is_standalone_line && started.length() > 1 {
+        for vid in started {
+          self.flush_pending_nav(vid)
+          self.ensure_voice(vid).push(Field(Tempo(q)))
+        }
+      } else {
+        self.flush_pending_nav(self.active_voice_id)
+        self.ensure_voice(self.active_voice_id).push(Field(Tempo(q)))
+      }
+      self.last_field_tag = Some('Q')
     }
-    'P' =>
+    'P' => {
       if extract_part_label_char(value) is Some(part_ch) {
         if is_standalone_line {
           self.current_body_part = Some(part_ch)
@@ -1811,6 +1935,7 @@ fn TuneBuilder::apply_inline_or_body_field(
             ignore(self.ensure_voice(self.active_voice_id))
           } else {
             for vid in self.voice_order {
+              self.flush_pending_nav(vid)
               if self.voice_last_part.get(vid) != Some(part_ch) {
                 if self.voice_elements.get(vid) is Some(arr) {
                   arr.push(Field(PartLabel(part_ch)))
@@ -1820,19 +1945,24 @@ fn TuneBuilder::apply_inline_or_body_field(
             }
           }
         } else {
+          self.flush_pending_nav(self.active_voice_id)
           self
           .ensure_voice(self.active_voice_id)
           .push(Field(PartLabel(part_ch)))
           self.voice_last_part[self.active_voice_id] = part_ch
         }
       }
+      self.last_field_tag = Some('P')
+    }
     'V' => {
+      self.flush_pending_nav(self.active_voice_id)
       let vd = parse_voice_spec(value, self.voice_defs, line)
       self.voice_defs[vd.id] = vd
       ignore(self.ensure_voice(vd.id))
       self.active_voice_id = vd.id
+      self.last_field_tag = Some('V')
     }
-    'w' =>
+    'w' => {
       if self.voice_last_line_start.get(self.active_voice_id) is Some(start_idx) &&
         self.voice_elements.get(self.active_voice_id) is Some(elems) {
         self.sync_all_spans(line, 1)
@@ -1842,22 +1972,76 @@ fn TuneBuilder::apply_inline_or_body_field(
           .unwrap_or(0) +
           1
         self.voice_last_lyric_verse[self.active_voice_id] = verse
+        self.voice_last_lyric_raw[self.active_voice_id] = value.to_owned()
         attach_lyrics_to_slice(elems, spans, start_idx, value, verse, line)
       }
-    'W' => self.words.push(value.trim().to_owned())
-    'U' =>
+      self.last_field_tag = Some('w')
+    }
+    'W' => {
+      self.words.push(value.trim().to_owned())
+      self.last_field_tag = Some('W')
+    }
+    '+' =>
+      match self.last_field_tag {
+        Some('w') =>
+          if self.voice_last_line_start.get(self.active_voice_id)
+            is Some(start_idx) &&
+            self.voice_elements.get(self.active_voice_id) is Some(elems) {
+            self.sync_all_spans(line, 1)
+            let spans = self.voice_spans.get(self.active_voice_id).unwrap_or([])
+            let verse = self.voice_last_lyric_verse
+              .get(self.active_voice_id)
+              .unwrap_or(1)
+            let prev_raw = self.voice_last_lyric_raw
+              .get(self.active_voice_id)
+              .unwrap_or("")
+            let combined = "\{prev_raw} \{value}"
+            self.voice_last_lyric_raw[self.active_voice_id] = combined
+            strip_verse_lyrics_from_slice(elems, spans, start_idx, verse)
+            attach_lyrics_to_slice(
+              elems, spans, start_idx, combined, verse, line,
+            )
+          }
+        Some('W') =>
+          if self.words.length() > 0 {
+            let last = self.words.length() - 1
+            let extra = value.trim().to_owned()
+            self.words[last] = "\{self.words[last]} \{extra}"
+          } else {
+            self.words.push(value.trim().to_owned())
+          }
+        Some('T') =>
+          if self.titles.length() > 0 {
+            let last = self.titles.length() - 1
+            let extra = value.trim().to_owned()
+            self.titles[last] = "\{self.titles[last]} \{extra}"
+          }
+        _ => ()
+      }
+    'U' => {
       if parse_user_symbol_def(value) is Some((sym, rep)) {
         self.user_symbols[sym] = rep
       }
-    'm' => if parse_macro_def(value) is Some(md) { self.macros.push(md) }
+      self.last_field_tag = Some('U')
+    }
+    'm' => {
+      if parse_macro_def(value) is Some(md) {
+        self.macros.push(md)
+      }
+      self.last_field_tag = Some('m')
+    }
     'I' => {
       let trimmed = value.trim()
       if ascii_lower(trimmed).has_prefix("midi ") {
         self.apply_midi_directive(trimmed[5:], line)
       }
+      self.last_field_tag = Some('I')
     }
-    'T' => self.titles.push(value.trim().to_owned())
-    _ => ()
+    'T' => {
+      self.titles.push(value.trim().to_owned())
+      self.last_field_tag = Some('T')
+    }
+    _ => self.last_field_tag = Some(tag)
   }
   self.sync_all_spans(line, 1)
 }
@@ -1879,14 +2063,18 @@ fn TuneBuilder::apply_user_symbol_replacement(
     ) {
     let inner = trimmed[1:trimmed.length() - 1]
     if parse_decoration_symbol(inner) is Some(de) {
-      self.ensure_voice(self.active_voice_id).push(de)
+      if de is NavMarker(nav) {
+        self.emit_nav_marker(nav)
+      } else {
+        self.ensure_voice(self.active_voice_id).push(de)
+      }
     }
   } else if chars.length() >= 2 &&
     chars[0] == '"' &&
     chars[chars.length() - 1] == '"' {
     let inner = trimmed[1:trimmed.length() - 1].to_owned()
     if parse_nav_text(inner) is Some(nav) {
-      self.ensure_voice(self.active_voice_id).push(NavMarker(nav))
+      self.emit_nav_marker(nav)
     } else if parse_tempo_change_text(inner) is Some(tc) {
       self.ensure_voice(self.active_voice_id).push(TempoChange(tc))
     } else {
@@ -1905,6 +2093,7 @@ fn TuneBuilder::parse_body_chunk(
   self.sync_all_spans(line, 1)
   self.voice_last_line_start[self.active_voice_id] = start_elems.length()
   self.voice_last_lyric_verse[self.active_voice_id] = 0
+  self.voice_last_lyric_raw.remove(self.active_voice_id)
   let preprocessed = preprocess_abc_body_chunk(
     chunk,
     self.macros,
@@ -1967,6 +2156,7 @@ fn TuneBuilder::parse_body_chunk(
           cur.pos += 1
         }
         let bar_tok = bar_sb.to_string()
+        self.flush_pending_nav(self.active_voice_id)
         let elems = self.ensure_voice(self.active_voice_id)
         elems.push(BarLine)
         if bar_tok.has_prefix(":") {
@@ -2038,6 +2228,7 @@ fn TuneBuilder::parse_body_chunk(
             cur.pos += 1
           }
           let bar_tok = bar_sb.to_string()
+          self.flush_pending_nav(self.active_voice_id)
           let elems = self.ensure_voice(self.active_voice_id)
           elems.push(BarLine)
           if bar_tok.has_suffix(":") {
@@ -2053,6 +2244,7 @@ fn TuneBuilder::parse_body_chunk(
           cur.pos += 1
           let nums = cur.parse_ending_numbers()
           if nums.length() > 0 {
+            self.flush_pending_nav(self.active_voice_id)
             self.ensure_voice(self.active_voice_id).push(Ending(nums))
           }
         } else {
@@ -2117,9 +2309,14 @@ fn TuneBuilder::parse_body_chunk(
             }
             let elems = self.ensure_voice(self.active_voice_id)
             for de in chord_decs {
-              elems.push(de)
+              if de is NavMarker(nav) {
+                self.emit_nav_marker(nav)
+              } else {
+                elems.push(de)
+              }
             }
             elems.push(Chord({ notes, duration, tied, }))
+            self.flush_pending_nav(self.active_voice_id)
           }
         }
       '{' => {
@@ -2179,7 +2376,7 @@ fn TuneBuilder::parse_body_chunk(
         }
         let ann_str = ann_sb.to_string()
         if parse_nav_text(ann_str) is Some(nav) {
-          self.ensure_voice(self.active_voice_id).push(NavMarker(nav))
+          self.emit_nav_marker(nav)
         } else if parse_tempo_change_text(ann_str) is Some(tc) {
           self.ensure_voice(self.active_voice_id).push(TempoChange(tc))
         } else {
@@ -2201,7 +2398,11 @@ fn TuneBuilder::parse_body_chunk(
           self.warn_or_raise(line, open_col, "Unclosed decoration '\{delim}'")
         }
         if parse_decoration_symbol(dec_sb.to_string()) is Some(de) {
-          self.ensure_voice(self.active_voice_id).push(de)
+          if de is NavMarker(nav) {
+            self.emit_nav_marker(nav)
+          } else {
+            self.ensure_voice(self.active_voice_id).push(de)
+          }
         }
       }
       'z' | 'x' => {
@@ -2210,6 +2411,7 @@ fn TuneBuilder::parse_body_chunk(
         self
         .ensure_voice(self.active_voice_id)
         .push(Rest(duration~, multi_measure=false))
+        self.flush_pending_nav(self.active_voice_id)
       }
       'Z' | 'X' => {
         cur.pos += 1
@@ -2218,6 +2420,7 @@ fn TuneBuilder::parse_body_chunk(
         self
         .ensure_voice(self.active_voice_id)
         .push(Rest(duration=Rat::from_int(count), multi_measure=true))
+        self.flush_pending_nav(self.active_voice_id)
       }
       'y' => {
         cur.pos += 1
@@ -2272,6 +2475,7 @@ fn TuneBuilder::parse_body_chunk(
           if self.strict {
             let note = cur.parse_note()
             self.ensure_voice(self.active_voice_id).push(Note(note))
+            self.flush_pending_nav(self.active_voice_id)
           } else {
             let bad_col = cur.pos + 1
             let note_opt : NoteSpec? = Some(cur.parse_note()) catch {
@@ -2289,6 +2493,7 @@ fn TuneBuilder::parse_body_chunk(
             }
             if note_opt is Some(note) {
               self.ensure_voice(self.active_voice_id).push(Note(note))
+              self.flush_pending_nav(self.active_voice_id)
             }
           }
         } else {
@@ -2307,6 +2512,9 @@ fn TuneBuilder::parse_body_chunk(
 
 ///|
 fn TuneBuilder::build(self : TuneBuilder) -> AbcTune {
+  for id in self.voice_order.copy() {
+    self.flush_pending_nav(id)
+  }
   self.sync_all_spans(1, 1)
   let resolved_unit = match self.unit_length {
     Some(l) => l
@@ -2338,19 +2546,46 @@ fn TuneBuilder::build(self : TuneBuilder) -> AbcTune {
     voices.push({ def, elements: [], spans: [], })
   }
   if self.header_fields.length() > 0 {
-    let prefixed : Array[VoiceElement] = []
-    let prefixed_spans : Array[SourceSpan] = []
-    for f in self.header_fields {
-      prefixed.push(Field(f))
-      prefixed_spans.push({ line: 1, col: 1, })
+    for v_idx in 0..<voices.length() {
+      let prefixed : Array[VoiceElement] = []
+      let prefixed_spans : Array[SourceSpan] = []
+      for f in self.header_fields {
+        let broadcast_to_all = match f {
+          MidiDrumMap(..)
+          | MidiMiddleC(_)
+          | BeatConfig(..)
+          | BeatString(_)
+          | BeatAccents(_)
+          | BeatMod(_)
+          | StressModel(_)
+          | TemperamentLinear(..)
+          | TemperamentNormal
+          | GraceFraction(_)
+          | GraceDivider(_)
+          | FermataFixed(_)
+          | ExpandOrnaments(_)
+          | NormalGate(_) => true
+          _ => false
+        }
+        if v_idx == 0 || broadcast_to_all {
+          prefixed.push(Field(f))
+          prefixed_spans.push({ line: 1, col: 1, })
+        }
+      }
+      if prefixed.length() > 0 {
+        for e in voices[v_idx].elements {
+          prefixed.push(e)
+        }
+        for sp in voices[v_idx].spans {
+          prefixed_spans.push(sp)
+        }
+        voices[v_idx] = {
+          ..voices[v_idx],
+          elements: prefixed,
+          spans: prefixed_spans,
+        }
+      }
     }
-    for e in voices[0].elements {
-      prefixed.push(e)
-    }
-    for sp in voices[0].spans {
-      prefixed_spans.push(sp)
-    }
-    voices[0] = { ..voices[0], elements: prefixed, spans: prefixed_spans, }
   }
   {
     reference: self.reference,
@@ -2384,7 +2619,8 @@ fn is_field_line(line : StringView) -> (Char, StringView)? {
     i += 1
   }
   match (first, second) {
-    (Some(tag), Some(':')) if is_ascii_alpha(tag) => Some((tag, line[2:]))
+    (Some(tag), Some(':')) if is_ascii_alpha(tag) || tag == '+' =>
+      Some((tag, line[2:]))
     _ => None
   }
 }
@@ -2468,6 +2704,9 @@ pub fn parse_abc_all(
   let mut continued_body = StringBuilder()
   let mut continued_line = 1
   let mut has_continuation = false
+  let mut continued_field_tag : Char? = None
+  let mut continued_field_val = StringBuilder()
+  let mut continued_field_line = 1
 
   let raw_lines = normalize_abc_source(source)
 
@@ -2476,6 +2715,13 @@ pub fn parse_abc_all(
     let trimmed_raw = raw.trim()
 
     if ascii_lower(trimmed_raw).has_prefix("%%midi ") {
+      if has_continuation {
+        if current is Some(tb) {
+          tb.parse_body_chunk(continued_body.to_string(), continued_line)
+        }
+        continued_body = StringBuilder()
+        has_continuation = false
+      }
       let rest = trimmed_raw[7:]
       match current {
         Some(tb) => tb.apply_midi_directive(rest, line_no)
@@ -2503,6 +2749,18 @@ pub fn parse_abc_all(
 
     let (cleaned, continues) = strip_comment_and_continuation(raw)
     if cleaned == "" {
+      if continued_field_tag is Some(ftag) {
+        if current is Some(tb) && tb.in_body {
+          tb.apply_inline_or_body_field(
+            ftag,
+            continued_field_val.to_string(),
+            continued_field_line,
+            is_standalone_line=true,
+          )
+        }
+        continued_field_tag = None
+        continued_field_val = StringBuilder()
+      }
       if has_continuation {
         if current is Some(tb) {
           tb.parse_body_chunk(continued_body.to_string(), continued_line)
@@ -2517,7 +2775,26 @@ pub fn parse_abc_all(
       continue
     }
 
-    if has_continuation {
+    if continued_field_tag is Some(ftag) {
+      continued_field_val.write_char(' ')
+      continued_field_val.write_string(cleaned)
+      if !continues {
+        if current is Some(tb) && tb.in_body {
+          tb.apply_inline_or_body_field(
+            ftag,
+            continued_field_val.to_string(),
+            continued_field_line,
+            is_standalone_line=true,
+          )
+        }
+        continued_field_tag = None
+        continued_field_val = StringBuilder()
+      }
+      continue
+    }
+
+    let field_opt = is_field_line(cleaned)
+    if has_continuation && field_opt is None {
       continued_body.write_char(' ')
       continued_body.write_string(cleaned)
       if !continues {
@@ -2530,7 +2807,14 @@ pub fn parse_abc_all(
       continue
     }
 
-    if is_field_line(cleaned) is Some((tag, val)) {
+    if field_opt is Some((tag, val)) {
+      if has_continuation {
+        if current is Some(tb) {
+          tb.parse_body_chunk(continued_body.to_string(), continued_line)
+        }
+        continued_body = StringBuilder()
+        has_continuation = false
+      }
       // File-header `U:`, `m:`, and `I:` before any tune begins apply to all tunes in the file
       if current is None && (tag == 'U' || tag == 'm' || tag == 'I') {
         match tag {
@@ -2623,6 +2907,11 @@ pub fn parse_abc_all(
           }
           _ => ()
         }
+      } else if continues && (tag == 'w' || tag == 'W' || tag == '+') {
+        continued_field_tag = Some(tag)
+        continued_field_val = StringBuilder()
+        continued_field_val.write_stringview(val)
+        continued_field_line = line_no
       } else {
         tb.apply_inline_or_body_field(
           tag,
@@ -2655,6 +2944,16 @@ pub fn parse_abc_all(
     }
   }
 
+  if continued_field_tag is Some(ftag) {
+    if current is Some(tb) && tb.in_body {
+      tb.apply_inline_or_body_field(
+        ftag,
+        continued_field_val.to_string(),
+        continued_field_line,
+        is_standalone_line=true,
+      )
+    }
+  }
   if has_continuation {
     if current is Some(tb) {
       tb.parse_body_chunk(continued_body.to_string(), continued_line)

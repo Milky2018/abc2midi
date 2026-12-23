@@ -953,3 +953,175 @@ test "property & fuzz invariants: zero panics and balanced NoteOn/NoteOff on ran
     assert_true(summary.total_ticks >= 0)
   }
 }
+
+///|
+test "cross-bar ties resolve seamlessly across changing & voice overlay layers" {
+  let score =
+    #|X:1
+    #|T:Overlay Tie Collapse
+    #|M:4/4
+    #|L:1/4
+    #|%%MIDI drummap d 82
+    #|V:1 name="Lead" program=73
+    #|V:2 name="Perc" clef=perc
+    #|K:C
+    #|V:1
+    #|G4 & C4- | C4 |
+    #|V:2
+    #|d2 z2 | z2 d2 |
+  let tune = @abc2midi.parse_abc(score)
+  let diags = @abc2midi.lint_tune(tune)
+  assert_eq(diags.length(), 0)
+  let midi = @abc2midi.compile_tune_to_midi(tune, normal_gate_percent=100)
+  assert_eq(midi.tracks[1].notes.length(), 2)
+  let c_notes = midi.tracks[1].notes.filter(n => n.pitch == 60)
+  assert_eq(c_notes.length(), 1)
+  assert_eq(c_notes[0].duration_ticks, 480 * 8)
+  assert_eq(midi.tracks[2].notes[0].pitch, 82)
+}
+
+///|
+test "broken-rhythm ties (C>-C), interleaved w:/+: lyrics with \\ continuations, and bare U: symbols" {
+  // 1) `C>-C` and `[CE]>-[CE]` tie across broken-rhythm markers into single merged notes
+  let br_tie = @abc2midi.compile_abc_to_midi(
+    "M:4/4\nL:1/4\nK:C\nC>-C D<E | [CE]>-[CE] [DF]2 |",
+    normal_gate_percent=100,
+  )
+  // Bar 1: C (960 ticks), D (240), E (720); Bar 2: C+E (960 ticks each), D+F (960 ticks each) -> 7 notes
+  assert_eq(br_tie.tracks[1].notes.length(), 7)
+  assert_eq(
+    (
+      br_tie.tracks[1].notes[0].pitch,
+      br_tie.tracks[1].notes[0].duration_ticks,
+      br_tie.tracks[1].notes[1].start_tick,
+    ),
+    (60, 960, 960),
+  )
+
+  // 2) Music `\` continuation interleaved with `w:` lyrics, plus `+:` field continuation and bare `U:`
+  let lyr_abc =
+    #|X:1
+    #|M:4/4
+    #|L:1/4
+    #|U: H = staccato
+    #|K:C
+    #|HC D \
+    #|w: do re
+    #|E F |
+    #|w: mi
+    #|+: fa
+  let lyr_midi = @abc2midi.compile_abc_to_midi(lyr_abc)
+  assert_eq(pitches_of_voice(lyr_midi, 1), [60, 62, 64, 65])
+  // `U: H = staccato` (without `!..!` delimiters) makes `HC` staccato (240 ticks)
+  assert_eq(lyr_midi.tracks[1].notes[0].duration_ticks, 240)
+  let syllables : Array[String] = []
+  for item in lyr_midi.tracks[1].lyrics {
+    syllables.push(item.text)
+  }
+  assert_eq(syllables, ["do ", "re ", "mi ", "fa "])
+}
+
+///|
+test "prefix navigation markers (!fine!G4, !D.C.alfine!e4, !D.S.alcoda!f4) play decorated notes in full" {
+  let dc_prefix = @abc2midi.compile_abc_to_midi(
+    "M:4/4\nL:1/4\nK:C\nC D E F | !fine!G4 | A B c d | !D.C.alfine!e4 |",
+  )
+  // Plays C D E F G (5) + A B c d e (5, including `e4`=76!) + D.C. -> C D E F G (5, including `G4`=67!) = 15 notes
+  assert_eq(pitches_of_voice(dc_prefix, 1), [
+    60, 62, 64, 65, 67, 69, 71, 72, 74, 76, 60, 62, 64, 65, 67,
+  ])
+
+  let ds_prefix = @abc2midi.compile_abc_to_midi(
+    "M:4/4\nL:1/4\nK:C\nC4 | !segno!D2 E2 | !coda!A4 | B2 c2 | !D.S.alcoda!f4 | !coda!g4 |",
+  )
+  // Plays C(60), D(62), E(64), A(69), B(71), c(72), f(77!), then D.S. -> D(62), E(64) -> Coda g(79!)
+  assert_eq(pitches_of_voice(ds_prefix, 1), [
+    60, 62, 64, 69, 71, 72, 77, 62, 64, 79,
+  ])
+}
+
+///|
+test "interleaved multi-voice M:/K:/Q: broadcast, transpose override, chord CC11 reset, and chord tie lint" {
+  // 1) Interleaved multi-voice score with standalone mid-body M:3/4, K:G, Q:1/4=90 + inline [Q:1/4=60] on V:2
+  let mv_score =
+    #|X:1
+    #|M:4/4
+    #|L:1/4
+    #|Q:1/4=120
+    #|V:1
+    #|V:2
+    #|K:C
+    #|[V:1] C D E F |
+    #|[V:2] C, G,, C, G,, |
+    #|M:3/4
+    #|K:G
+    #|Q:1/4=90
+    #|[V:1] F G A |
+    #|[V:2] F, G, [Q:1/4=60] A, |
+  let mv_tune = @abc2midi.parse_abc(mv_score)
+  assert_eq(@abc2midi.lint_tune(mv_tune).length(), 0)
+  let mv_midi = @abc2midi.compile_tune_to_midi(mv_tune)
+  // Both V:1 (`F` -> F#4 = 66) and V:2 (`F,` -> F#3 = 54) switched to G major in bar 2
+  assert_eq(pitches_of_voice(mv_midi, 1), [60, 62, 64, 65, 66, 67, 69])
+  assert_eq(pitches_of_voice(mv_midi, 2), [48, 43, 48, 43, 54, 55, 57])
+  let summary = @abc2midi.inspect_midi_bytes(mv_midi.to_bytes())
+  assert_eq(summary.tempos_us, [500000, 666667, 1000000])
+
+  // 2) `%%MIDI transpose` overrides prior `K:... transpose=` (matching C abc2midi), while `rtranspose` adds
+  let tr_midi = @abc2midi.compile_abc_to_midi(
+    "M:4/4\nL:1/4\nK:C transpose=2\nC2 |\n%%MIDI rtranspose 3\nC2 |\n%%MIDI transpose -2\nC2 |",
+  )
+  assert_eq(pitches_of_voice(tr_midi, 1), [62, 65, 58])
+
+  // 3) Hairpin ending before a Chord resets CC 11 (Expression) back to 100
+  let hp_chord = @abc2midi.compile_abc_to_midi(
+    "M:4/4\nL:1/4\nK:C\n!>(! C D E F !>)! | [CEG]4 |",
+  )
+  let mut last_cc11 = -1
+  for ev in hp_chord.tracks[1].events {
+    if ev.kind is ControlChange(controller=11, value~, ..) {
+      last_cc11 = value
+    }
+  }
+  assert_eq(last_cc11, 100)
+
+  // 4) Chord tie linter: `C2- [CE]2 | [CE]2- C2 |` has 0 warnings, while `C2- [DF]2 |` warns
+  assert_eq(
+    @abc2midi.lint_tune(
+      @abc2midi.parse_abc("M:4/4\nL:1/4\nK:C\nC2- [CE]2 | [CE]2- C2 |"),
+    ).length(),
+    0,
+  )
+  assert_eq(
+    @abc2midi.lint_tune(@abc2midi.parse_abc("M:4/4\nL:1/4\nK:C\nC2- [DF]2 |")).length(),
+    1,
+  )
+}
+
+///|
+test "zero-duration NoteOn/NoteOff SMF round-trip stability and post-EOT chunk padding tolerance" {
+  // Hand-crafted SMF Format 0 track containing:
+  // - delta=0, NoteOn(ch=9, pitch=70, vel=85)
+  // - delta=0, NoteOn(ch=9, pitch=70, vel=0)  [0-tick drum hit at tick 0!]
+  // - delta=60, NoteOn(ch=9, pitch=70, vel=102)
+  // - delta=25, NoteOn(ch=9, pitch=70, vel=0)
+  // - delta=0, FF 2F 00 (End-of-Track)
+  // - 2 trailing 0x00 padding bytes inside MTrk chunk length (17 + 2 = 19 = 0x13 bytes)
+  let raw_smf : Bytes = b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x01\xe0MTrk\x00\x00\x00\x13\x00\x99\x46\x55\x00\x46\x00\x3c\x46\x66\x19\x46\x00\x00\xff\x2f\x00\x00\x00"
+  let m0 = @abc2midi.MidiFile::from_bytes(raw_smf)
+  assert_eq(m0.tracks[0].notes.length(), 2)
+  assert_eq(
+    (m0.tracks[0].notes[0].start_tick, m0.tracks[0].notes[0].duration_ticks),
+    (0, 1),
+  )
+  assert_eq(
+    (m0.tracks[0].notes[1].start_tick, m0.tracks[0].notes[1].duration_ticks),
+    (60, 25),
+  )
+
+  // Re-encode with both standard and Running Status modes and verify zero note loss or pairing shift!
+  let m_std = @abc2midi.MidiFile::from_bytes(m0.to_bytes(running_status=false))
+  let m_rs = @abc2midi.MidiFile::from_bytes(m0.to_bytes(running_status=true))
+  assert_eq(m_std.tracks[0].notes, m0.tracks[0].notes)
+  assert_eq(m_rs.tracks[0].notes, m0.tracks[0].notes)
+}

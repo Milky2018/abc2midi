@@ -66,11 +66,22 @@ fn parse_user_symbol_def(spec : StringView) -> (Char, String)? {
     return None
   }
   let low_rhs = ascii_lower(rhs)
+  let rhs_chars = string_to_chars(rhs)
+  let has_delims = rhs_chars.length() >= 2 &&
+    (
+      (rhs_chars[0] == '!' && rhs_chars[rhs_chars.length() - 1] == '!') ||
+      (rhs_chars[0] == '+' && rhs_chars[rhs_chars.length() - 1] == '+') ||
+      (rhs_chars[0] == '"' && rhs_chars[rhs_chars.length() - 1] == '"')
+    )
   let rep = if low_rhs == "!nil!" ||
     low_rhs == "!none!" ||
     low_rhs == "+nil+" ||
-    low_rhs == "+none+" {
+    low_rhs == "+none+" ||
+    low_rhs == "nil" ||
+    low_rhs == "none" {
     ""
+  } else if !has_delims && parse_decoration_symbol(rhs) is Some(_) {
+    "!\{rhs}!"
   } else {
     rhs.to_owned()
   }

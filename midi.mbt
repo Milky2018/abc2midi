@@ -559,6 +559,9 @@ pub fn MidiFile::from_bytes(data : BytesView) -> MidiFile raise AbcError {
           _ => ()
         }
         cur = payload_end
+        if saw_eot {
+          break
+        }
       } else if status == 0xF0 || status == 0xF7 {
         let (sysex_len, payload_start) = read_vlq(data, cur, trk_end)
         let payload_end = payload_start + sysex_len
@@ -566,6 +569,18 @@ pub fn MidiFile::from_bytes(data : BytesView) -> MidiFile raise AbcError {
           raise InvalidMidiError(message="SysEx overflows track \{t}")
         }
         cur = payload_end
+      } else if status >= 0xF1 && status <= 0xFE {
+        let skip = match status {
+          0xF2 => 2
+          0xF1 | 0xF3 => 1
+          _ => 0
+        }
+        if cur + skip > trk_end {
+          raise InvalidMidiError(
+            message="Truncated system common message in track \{t}",
+          )
+        }
+        cur += skip
       } else {
         let high = status & 0xF0
         let ch = status & 0x0F
@@ -609,31 +624,14 @@ pub fn MidiFile::from_bytes(data : BytesView) -> MidiFile raise AbcError {
                   }
                 }
                 q.push((tick, d2))
-              } else {
-                events.push({
-                  tick,
-                  kind: NoteOff(channel=ch, pitch=d1, velocity=0),
-                })
-                if active_on.get((ch, d1)) is Some(q) && q.length() > 0 {
-                  let (st, vel) = q.remove(0)
-                  let dur = if tick > st { tick - st } else { 1 }
-                  notes.push({
-                    start_tick: st,
-                    duration_ticks: dur,
-                    channel: ch,
-                    pitch: d1,
-                    velocity: vel,
-                  })
-                }
-              }
-            0x80 => {
-              events.push({
-                tick,
-                kind: NoteOff(channel=ch, pitch=d1, velocity=d2),
-              })
-              if active_on.get((ch, d1)) is Some(q) && q.length() > 0 {
+              } else if active_on.get((ch, d1)) is Some(q) && q.length() > 0 {
                 let (st, vel) = q.remove(0)
                 let dur = if tick > st { tick - st } else { 1 }
+                let off_tick = st + dur
+                events.push({
+                  tick: off_tick,
+                  kind: NoteOff(channel=ch, pitch=d1, velocity=0),
+                })
                 notes.push({
                   start_tick: st,
                   duration_ticks: dur,
@@ -641,8 +639,34 @@ pub fn MidiFile::from_bytes(data : BytesView) -> MidiFile raise AbcError {
                   pitch: d1,
                   velocity: vel,
                 })
+              } else {
+                events.push({
+                  tick,
+                  kind: NoteOff(channel=ch, pitch=d1, velocity=0),
+                })
               }
-            }
+            0x80 =>
+              if active_on.get((ch, d1)) is Some(q) && q.length() > 0 {
+                let (st, vel) = q.remove(0)
+                let dur = if tick > st { tick - st } else { 1 }
+                let off_tick = st + dur
+                events.push({
+                  tick: off_tick,
+                  kind: NoteOff(channel=ch, pitch=d1, velocity=d2),
+                })
+                notes.push({
+                  start_tick: st,
+                  duration_ticks: dur,
+                  channel: ch,
+                  pitch: d1,
+                  velocity: vel,
+                })
+              } else {
+                events.push({
+                  tick,
+                  kind: NoteOff(channel=ch, pitch=d1, velocity=d2),
+                })
+              }
             0xB0 =>
               events.push({
                 tick,

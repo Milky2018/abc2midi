@@ -268,9 +268,12 @@ pub fn lint_tune(tune : AbcTune) -> Array[AbcWarning] {
     let mut next_broken : Rat? = None
     let mut consumed_idx = -1
     let mut cur_layer = 0
+    let mut bar_saw_note_at_zero = false
 
     let bar_alts : Map[(DiatonicStep, Int32), Int32] = Map([])
-    let open_ties : Map[Int32, (DiatonicStep, Int32, Int32, SourceSpan)] = Map([])
+    let open_ties : Map[Int32, Array[(DiatonicStep, Int32, Int32, SourceSpan)]] = Map([],
+    )
+    let cross_bar_ties : Array[(DiatonicStep, Int32, Int32, Int32, SourceSpan)] = []
     let slur_stack : Array[SourceSpan] = []
     let checkpoints : Array[(Int32, Rat, SourceSpan)] = []
 
@@ -295,7 +298,14 @@ pub fn lint_tune(tune : AbcTune) -> Array[AbcWarning] {
               message: "Unmatched closing slur ')'",
             })
           }
-        Ending(_) | Field(PartLabel(_)) => open_ties.clear()
+        Ending(_)
+        | Field(PartLabel(_))
+        | RepeatStart
+        | RepeatEnd
+        | RepeatEndCount(_) => {
+          open_ties.clear()
+          cross_bar_ties.clear()
+        }
         Field(Key(new_k, ..)) => {
           key = new_k
           bar_alts.clear()
@@ -312,6 +322,33 @@ pub fn lint_tune(tune : AbcTune) -> Array[AbcWarning] {
           bar_alts.clear()
           cur_layer = 0
           if has_music_in_bar {
+            if cross_bar_ties.length() > 0 {
+              for item in cross_bar_ties {
+                let (_, _, _, t_bar, t_sp) = item
+                let msg = if bar_saw_note_at_zero {
+                  "Mismatched tie '-': tied notes have different pitches (use '(...)' for a slur)"
+                } else {
+                  "Tie '-' cannot connect a note to a rest"
+                }
+                warnings.push({
+                  line: t_sp.line,
+                  col: t_sp.col,
+                  voice_id: Some(voice.def.id),
+                  bar_number: Some(t_bar),
+                  message: msg,
+                })
+              }
+              cross_bar_ties.clear()
+            }
+            open_ties.each((_, arr) => {
+              for v in arr {
+                let (ts, to, tsemi, tsp) = v
+                cross_bar_ties.push((ts, to, tsemi, bar_number, tsp))
+              }
+            })
+            open_ties.clear()
+            bar_saw_note_at_zero = false
+
             let eff = if max_overlay_dur > bar_dur {
               max_overlay_dur
             } else {
@@ -376,15 +413,18 @@ pub fn lint_tune(tune : AbcTune) -> Array[AbcWarning] {
             bar_start_span = sp
             has_music_in_bar = true
           }
-          if open_ties.get(cur_layer) is Some((_, _, _, t_sp)) {
+          if open_ties.get(cur_layer) is Some(arr) {
             open_ties.remove(cur_layer)
-            warnings.push({
-              line: t_sp.line,
-              col: t_sp.col,
-              voice_id: Some(voice.def.id),
-              bar_number: Some(bar_number),
-              message: "Tie '-' cannot connect a note to a rest",
-            })
+            for item in arr {
+              let (_, _, _, t_sp) = item
+              warnings.push({
+                line: t_sp.line,
+                col: t_sp.col,
+                voice_id: Some(voice.def.id),
+                bar_number: Some(bar_number),
+                message: "Tie '-' cannot connect a note to a rest",
+              })
+            }
           }
           let d = if multi_measure {
             duration * meter.measure_length()
@@ -414,23 +454,67 @@ pub fn lint_tune(tune : AbcTune) -> Array[AbcWarning] {
             has_music_in_bar = true
           }
           let cur_semi = lint_resolve_semitone(n.pitch, key, bar_alts)
-          if open_ties.get(cur_layer) is Some((t_step, t_oct, t_semi, t_sp)) {
+          if bar_dur.is_zero() {
+            bar_saw_note_at_zero = true
+            let mut matched_cb : Int32? = None
+            for cb_idx, item in cross_bar_ties {
+              let (t_step, t_oct, t_semi, _, _) = item
+              let same_written = n.pitch.accidental is None &&
+                n.pitch.step == t_step &&
+                n.pitch.octave == t_oct
+              if same_written || cur_semi == t_semi {
+                matched_cb = Some(cb_idx)
+                break
+              }
+            }
+            if matched_cb is Some(cb_idx) {
+              ignore(cross_bar_ties.remove(cb_idx))
+            }
+          }
+          if open_ties.get(cur_layer) is Some(arr) {
             open_ties.remove(cur_layer)
-            let same_written = n.pitch.accidental is None &&
-              n.pitch.step == t_step &&
-              n.pitch.octave == t_oct
-            if !same_written && cur_semi != t_semi {
-              warnings.push({
-                line: t_sp.line,
-                col: t_sp.col,
-                voice_id: Some(voice.def.id),
-                bar_number: Some(bar_number),
-                message: "Mismatched tie '-': tied notes have different pitches (use '(...)' for a slur)",
-              })
+            if arr.length() == 1 {
+              let (t_step, t_oct, t_semi, t_sp) = arr[0]
+              let same_written = n.pitch.accidental is None &&
+                n.pitch.step == t_step &&
+                n.pitch.octave == t_oct
+              if !same_written && cur_semi != t_semi {
+                warnings.push({
+                  line: t_sp.line,
+                  col: t_sp.col,
+                  voice_id: Some(voice.def.id),
+                  bar_number: Some(bar_number),
+                  message: "Mismatched tie '-': tied notes have different pitches (use '(...)' for a slur)",
+                })
+              }
+            } else {
+              let mut any_matched = false
+              for item in arr {
+                let (t_step, t_oct, t_semi, _) = item
+                let same_written = n.pitch.accidental is None &&
+                  n.pitch.step == t_step &&
+                  n.pitch.octave == t_oct
+                if same_written || cur_semi == t_semi {
+                  any_matched = true
+                  break
+                }
+              }
+              if !any_matched && arr.length() > 0 {
+                let (_, _, _, t_sp) = arr[0]
+                warnings.push({
+                  line: t_sp.line,
+                  col: t_sp.col,
+                  voice_id: Some(voice.def.id),
+                  bar_number: Some(bar_number),
+                  message: "Mismatched tie '-': tied notes have different pitches (use '(...)' for a slur)",
+                })
+              }
             }
           }
           if n.tied {
-            open_ties[cur_layer] = (n.pitch.step, n.pitch.octave, cur_semi, sp)
+            open_ties[cur_layer] = [
+              (n.pitch.step, n.pitch.octave, cur_semi, sp),
+            ]
           }
           let mut scale = unit_length
           if tuplet_rem > 0 {
@@ -454,15 +538,66 @@ pub fn lint_tune(tune : AbcTune) -> Array[AbcWarning] {
             bar_start_span = sp
             has_music_in_bar = true
           }
-          open_ties.remove(cur_layer)
+          let chord_semis : Array[(PitchSpec, Int32, Bool)] = []
           for cn in c.notes {
-            ignore(lint_resolve_semitone(cn.pitch, key, bar_alts))
-          }
-          if (c.tied || c.notes.iter().any(cn => cn.tied)) &&
-            c.notes.length() == 1 {
-            let cn = c.notes[0]
             let s = lint_resolve_semitone(cn.pitch, key, bar_alts)
-            open_ties[cur_layer] = (cn.pitch.step, cn.pitch.octave, s, sp)
+            chord_semis.push((cn.pitch, s, c.tied || cn.tied))
+          }
+          if open_ties.get(cur_layer) is Some(arr) {
+            open_ties.remove(cur_layer)
+            for item in arr {
+              let (t_step, t_oct, t_semi, t_sp) = item
+              let mut matched = false
+              for triple in chord_semis {
+                let (cp, cs, _) = triple
+                let same_written = cp.accidental is None &&
+                  cp.step == t_step &&
+                  cp.octave == t_oct
+                if same_written || cs == t_semi {
+                  matched = true
+                  break
+                }
+              }
+              if !matched {
+                warnings.push({
+                  line: t_sp.line,
+                  col: t_sp.col,
+                  voice_id: Some(voice.def.id),
+                  bar_number: Some(bar_number),
+                  message: "Mismatched tie '-': tied notes have different pitches (use '(...)' for a slur)",
+                })
+              }
+            }
+          }
+          if bar_dur.is_zero() {
+            bar_saw_note_at_zero = true
+            for triple in chord_semis {
+              let (cp, cs, _) = triple
+              let mut matched_cb : Int32? = None
+              for cb_idx, item in cross_bar_ties {
+                let (t_step, t_oct, t_semi, _, _) = item
+                let same_written = cp.accidental is None &&
+                  cp.step == t_step &&
+                  cp.octave == t_oct
+                if same_written || cs == t_semi {
+                  matched_cb = Some(cb_idx)
+                  break
+                }
+              }
+              if matched_cb is Some(cb_idx) {
+                ignore(cross_bar_ties.remove(cb_idx))
+              }
+            }
+          }
+          let next_open : Array[(DiatonicStep, Int32, Int32, SourceSpan)] = []
+          for triple in chord_semis {
+            let (cp, s, is_t) = triple
+            if is_t {
+              next_open.push((cp.step, cp.octave, s, sp))
+            }
+          }
+          if next_open.length() > 0 {
+            open_ties[cur_layer] = next_open
           }
           let mut scale = unit_length * c.duration
           if tuplet_rem > 0 {
@@ -482,6 +617,24 @@ pub fn lint_tune(tune : AbcTune) -> Array[AbcWarning] {
           bar_dur = bar_dur + c.notes[0].duration * scale
         }
         _ => ()
+      }
+    }
+
+    if has_music_in_bar && cross_bar_ties.length() > 0 {
+      for item in cross_bar_ties {
+        let (_, _, _, t_bar, t_sp) = item
+        let msg = if bar_saw_note_at_zero {
+          "Mismatched tie '-': tied notes have different pitches (use '(...)' for a slur)"
+        } else {
+          "Tie '-' cannot connect a note to a rest"
+        }
+        warnings.push({
+          line: t_sp.line,
+          col: t_sp.col,
+          voice_id: Some(voice.def.id),
+          bar_number: Some(t_bar),
+          message: msg,
+        })
       }
     }
 

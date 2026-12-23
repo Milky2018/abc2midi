@@ -325,7 +325,7 @@ fn emit_rpn_bend_sensitivity(
 
 ///|
 priv struct PendingTie {
-  overlay_layer : Int32
+  mut overlay_layer : Int32
   step : DiatonicStep
   octave : Int32
   midi_pitch : Int32
@@ -713,6 +713,7 @@ fn schedule_or_tie_note(
       )
     None => None
   }
+  // Pass 1: prefer matching a pending tie in the same `&` overlay layer.
   for idx, tie in pending_ties {
     if !tie.touched &&
       tie.overlay_layer == overlay_layer &&
@@ -731,11 +732,32 @@ fn schedule_or_tie_note(
       }
     }
   }
+  // Pass 2: allow cross-bar ties from an `&` overlay layer to resolve in another layer
+  // at the exact barline onset (e.g. `| G4 & D4- | D4 |`).
+  if matched_idx is None {
+    for idx, tie in pending_ties {
+      if !tie.touched && tie.end_time == onset {
+        match explicit_resolved {
+          Some((ep, eb)) =>
+            if tie.midi_pitch == ep && tie.pitch_bend == eb {
+              matched_idx = Some(idx)
+              break
+            }
+          None =>
+            if tie.step == spec.pitch.step && tie.octave == spec.pitch.octave {
+              matched_idx = Some(idx)
+              break
+            }
+        }
+      }
+    }
+  }
 
   let note_end = onset + dur
   match matched_idx {
     Some(idx) => {
       let tie = pending_ties[idx]
+      tie.overlay_layer = overlay_layer
       tie.end_time = note_end
       tie.tail_gate = tail_gate
       pool.extend_channel_busy(tie.channel, note_end.to_ticks(whole_ticks))
@@ -1136,6 +1158,20 @@ fn interpolate_tempo_us(span : TempoRampSpan, now : Rat) -> Int32 {
 }
 
 ///|
+fn push_conductor_event_dedup(
+  conductor_events : Array[MidiEvent],
+  tick : Int32,
+  kind : MidiEventKind,
+) -> Unit {
+  for ev in conductor_events {
+    if ev.tick == tick && ev.kind == kind {
+      return
+    }
+  }
+  conductor_events.push({ tick, kind, })
+}
+
+///|
 fn allocate_melodic_channel(
   used : Map[Int32, Bool],
   cursor : Ref[Int32],
@@ -1239,6 +1275,7 @@ pub fn compile_tune_to_midi(
   let clamped_gchord_prog = gchord_program.clamp(min=0, max=127)
 
   let custom_chords : Map[String, Array[Int32]] = Map([])
+  let drum_map : Map[(DiatonicStep, Int32, Int64, Int64), Int32] = Map([])
   let mut pending_gchord_tracks : Array[MidiTrack] = []
   let mut pending_drum_track : MidiTrack? = None
   let mut pending_drone_track : MidiTrack? = None
@@ -1269,8 +1306,7 @@ pub fn compile_tune_to_midi(
     let mut meter = tune.meter
     let mut unit_length = tune.unit_length
     let mut active_tempo = tune.tempo
-    let mut key_transpose = tune.key_transpose
-    let mut voice_transpose = voice.def.transpose
+    let mut active_transpose = tune.key_transpose + voice.def.transpose
     let mut active_middle_c = 60
     let mut gate_percent = normal_gate_percent.clamp(min=10, max=100)
     let mut temp_oct_cents = 1200.0
@@ -1313,8 +1349,6 @@ pub fn compile_tune_to_midi(
     let mut drone_v1 = 80
     let mut drone_v2 = 80
     let drone_segments : Array[DroneSegment] = []
-
-    let drum_map : Map[(DiatonicStep, Int32, Int64, Int64), Int32] = Map([])
 
     let track_label = match voice.def.name {
       Some(nm) if nm != "" => nm
@@ -1492,13 +1526,12 @@ pub fn compile_tune_to_midi(
             ATempo => {
               tempo_ramp = None
               active_us_per_quarter = saved_a_tempo_us
-              if is_primary_voice {
-                let tick = time_whole.to_ticks(whole_ticks)
-                conductor_events.push({
-                  tick,
-                  kind: Tempo(active_us_per_quarter),
-                })
-              }
+              let tick = time_whole.to_ticks(whole_ticks)
+              push_conductor_event_dedup(
+                conductor_events,
+                tick,
+                Tempo(active_us_per_quarter),
+              )
             }
           }
         LyricSyllable(syl) => {
@@ -1515,8 +1548,7 @@ pub fn compile_tune_to_midi(
         Annotation(text) =>
           if gchord_enabled &&
             parse_guitar_chord(text, custom_chords~) is Some(parsed_chord) {
-            let total_tr = key_transpose +
-              voice_transpose +
+            let total_tr = active_transpose +
               global_transpose +
               (active_middle_c - 60) +
               tuning_semi_round
@@ -1561,7 +1593,7 @@ pub fn compile_tune_to_midi(
             Key(new_key, transpose=tr_opt) => {
               key = new_key
               if tr_opt is Some(tr) {
-                key_transpose = tr
+                active_transpose = tr
               }
               bar_accidentals.clear()
               bar_micro_alts.clear()
@@ -1574,20 +1606,20 @@ pub fn compile_tune_to_midi(
                   pitch2: drone_p2,
                   vel1: drone_v1,
                   vel2: drone_v2,
-                  transpose: key_transpose +
-                  voice_transpose +
+                  transpose: active_transpose +
                   global_transpose +
                   (active_middle_c - 60),
                 })
               }
-              if is_primary_voice && !new_key.is_none && !is_percussion {
-                conductor_events.push({
+              if !new_key.is_none && !is_percussion {
+                push_conductor_event_dedup(
+                  conductor_events,
                   tick,
-                  kind: KeySignature(
+                  KeySignature(
                     fifths=new_key.midi_fifths(),
                     is_minor=new_key.mode.is_minor_like(),
                   ),
-                })
+                )
               }
             }
             Meter(new_meter) => {
@@ -1614,13 +1646,12 @@ pub fn compile_tune_to_midi(
                   velocities: drum_vels.copy(),
                 })
               }
-              if is_primary_voice {
-                let (nn, dd, cc) = meter_to_midi_time_sig(new_meter)
-                conductor_events.push({
-                  tick,
-                  kind: TimeSignature(num=nn, den_pow2=dd, clocks_per_click=cc),
-                })
-              }
+              let (nn, dd, cc) = meter_to_midi_time_sig(new_meter)
+              push_conductor_event_dedup(
+                conductor_events,
+                tick,
+                TimeSignature(num=nn, den_pow2=dd, clocks_per_click=cc),
+              )
             }
             UnitLength(new_unit) => unit_length = new_unit
             Tempo(new_tempo) => {
@@ -1628,12 +1659,11 @@ pub fn compile_tune_to_midi(
               tempo_ramp = None
               active_us_per_quarter = new_tempo.microseconds_per_quarter()
               saved_a_tempo_us = active_us_per_quarter
-              if is_primary_voice {
-                conductor_events.push({
-                  tick,
-                  kind: Tempo(active_us_per_quarter),
-                })
-              }
+              push_conductor_event_dedup(
+                conductor_events,
+                tick,
+                Tempo(active_us_per_quarter),
+              )
             }
             MidiProgram(prog) => {
               current_program = prog.clamp(min=0, max=127)
@@ -1657,7 +1687,7 @@ pub fn compile_tune_to_midi(
               }
             }
             MidiTranspose(tr) => {
-              voice_transpose = tr
+              active_transpose = tr
               if drone_enabled {
                 drone_segments.push({
                   start_time: time_whole,
@@ -1667,15 +1697,14 @@ pub fn compile_tune_to_midi(
                   pitch2: drone_p2,
                   vel1: drone_v1,
                   vel2: drone_v2,
-                  transpose: key_transpose +
-                  voice_transpose +
+                  transpose: active_transpose +
                   global_transpose +
                   (active_middle_c - 60),
                 })
               }
             }
             MidiRTranspose(dtr) => {
-              voice_transpose += dtr
+              active_transpose += dtr
               if drone_enabled {
                 drone_segments.push({
                   start_time: time_whole,
@@ -1685,8 +1714,7 @@ pub fn compile_tune_to_midi(
                   pitch2: drone_p2,
                   vel1: drone_v1,
                   vel2: drone_v2,
-                  transpose: key_transpose +
-                  voice_transpose +
+                  transpose: active_transpose +
                   global_transpose +
                   (active_middle_c - 60),
                 })
@@ -1703,8 +1731,7 @@ pub fn compile_tune_to_midi(
                   pitch2: drone_p2,
                   vel1: drone_v1,
                   vel2: drone_v2,
-                  transpose: key_transpose +
-                  voice_transpose +
+                  transpose: active_transpose +
                   global_transpose +
                   (active_middle_c - 60),
                 })
@@ -1882,8 +1909,7 @@ pub fn compile_tune_to_midi(
                 pitch2: drone_p2,
                 vel1: drone_v1,
                 vel2: drone_v2,
-                transpose: key_transpose +
-                voice_transpose +
+                transpose: active_transpose +
                 global_transpose +
                 (active_middle_c - 60),
               })
@@ -1903,8 +1929,7 @@ pub fn compile_tune_to_midi(
                   pitch2: drone_p2,
                   vel1: drone_v1,
                   vel2: drone_v2,
-                  transpose: key_transpose +
-                  voice_transpose +
+                  transpose: active_transpose +
                   global_transpose +
                   (active_middle_c - 60),
                 })
@@ -1993,7 +2018,7 @@ pub fn compile_tune_to_midi(
           let total_transpose = if is_percussion {
             0
           } else {
-            key_transpose + voice_transpose + global_transpose
+            active_transpose + global_transpose
           }
           let (eff_onset, eff_full_dur) = if stress_model == 2 && !is_percussion {
             let w0_raw = current_bar_start +
@@ -2194,7 +2219,7 @@ pub fn compile_tune_to_midi(
           let total_transpose = if is_percussion {
             0
           } else {
-            key_transpose + voice_transpose + global_transpose
+            active_transpose + global_transpose
           }
           let (eff_onset, eff_adv_dur) = if stress_model == 2 && !is_percussion {
             let w0_raw = current_bar_start +
@@ -2227,7 +2252,14 @@ pub fn compile_tune_to_midi(
               }
               hv
             }
-            None => velocity
+            None => {
+              if pool.last_cc11 != -1 && pool.last_cc11 != 100 {
+                let tick = main_onset.to_ticks(whole_ticks)
+                pool.broadcast_cc(events, tick, 11, 100)
+                pool.last_cc11 = 100
+              }
+              velocity
+            }
           }
 
           let stressed_vel = resolve_c_beat_velocity(
@@ -2499,6 +2531,14 @@ pub fn compile_tune_to_midi(
       )
     }
   }
+
+  conductor_events.sort_by((a, b) => {
+    if a.tick != b.tick {
+      a.tick.compare(b.tick)
+    } else {
+      event_priority(a.kind).compare(event_priority(b.kind))
+    }
+  })
 
   let tracks : Array[MidiTrack] = []
   tracks.push({
